@@ -25,3 +25,7 @@ Run the tests with `cargo test --locked`.
 This is reachability checking of a finite graph. Generating schedules from Atto actors and temporal logic are future work.
 
 This project covers the scope proposed under `atto-model-check.rs`.
+
+## Input limits
+
+Standard input is limited to 1 MiB.
