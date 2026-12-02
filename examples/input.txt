@@ -1,0 +1,5 @@
+start idle
+edge idle waiting
+edge waiting idle
+edge waiting corrupt
+unsafe corrupt
