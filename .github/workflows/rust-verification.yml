@@ -1,0 +1,26 @@
+name: Rust verification
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - 'dev/**'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Record toolchain and revision
+        run: |
+          rustc --version
+          cargo --version
+          git rev-parse HEAD
+      - name: Debug tests
+        run: cargo test --locked --all-targets
+      - name: Release tests
+        run: cargo test --locked --release --all-targets
