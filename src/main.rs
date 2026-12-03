@@ -55,6 +55,99 @@ fn run(input: &str, _args: &[String]) -> Result<String, String> {
     ))
 }
 
+
+ // A progress-free reachable cycle is a possible infinite non-progress
+ // execution under unrestricted scheduling, not a fairness-aware proof.
+ fn liveness(input: &str) -> Result<String, String> {
+     let mut root = None;
+     let mut edges = BTreeMap::<&str, BTreeSet<&str>>::new();
+     let mut terminal = BTreeSet::new();
+     let mut progress = BTreeSet::new();
+     let mut unsafe_states = BTreeSet::new();
+     for (line, f) in rows(input) {
+         match f.as_slice() {
+             ["start", name] if root.is_none() => root = Some(*name),
+             ["edge", a, b] => { edges.entry(a).or_default().insert(b); }
+             ["terminal", name] => { terminal.insert(*name); }
+             ["progress", name] => { progress.insert(*name); }
+             ["unsafe", name] => { unsafe_states.insert(*name); }
+             _ => return Err(format!("line {line}: invalid liveness record")),
+         }
+     }
+     let root = root.ok_or("missing start")?;
+     if terminal.iter().any(|s| edges.contains_key(s)) {
+         return Err("terminal states must not have outgoing edges".into());
+     }
+     let mut parent = BTreeMap::from([(root, root)]);
+     let mut queue = VecDeque::from([root]);
+     let mut deadlock = None;
+     while let Some(state) = queue.pop_front() {
+         if unsafe_states.contains(state) {
+             return Ok(format!("unsafe: {}\n", path_to(root, state, &parent).join(" -> ")));
+         }
+         if let Some(next) = edges.get(state) {
+             for &child in next {
+                 if let std::collections::btree_map::Entry::Vacant(place) = parent.entry(child) {
+                     place.insert(state);
+                     queue.push_back(child);
+                 }
+             }
+         } else if !terminal.contains(state) && deadlock.is_none() {
+             deadlock = Some(state);
+         }
+     }
+     if let Some(state) = deadlock {
+         return Ok(format!("deadlock: {}\n", path_to(root, state, &parent).join(" -> ")));
+     }
+
+     // Iterative DFS on the reachable induced graph excluding progress states.
+     // Gray nodes are exactly the active stack; a gray edge closes a cycle.
+     let mut color = BTreeMap::<&str, u8>::new();
+     for &start in parent.keys() {
+         if progress.contains(start) || color.contains_key(start) {
+             continue;
+         }
+         color.insert(start, 1);
+         let children = |s: &str| {
+             edges.get(s).into_iter().flatten().copied()
+                 .filter(|n| !progress.contains(n)).collect::<Vec<_>>()
+         };
+         let mut stack = vec![(start, children(start).into_iter())];
+         while let Some((state, next)) = stack.last_mut() {
+             let Some(child) = next.next() else {
+                 color.insert(*state, 2);
+                 stack.pop();
+                 continue;
+             };
+             match color.get(child).copied() {
+                 Some(1) => {
+                     let mut cycle: Vec<_> = stack.iter().skip_while(|(s, _)| *s != child)
+                         .map(|(s, _)| *s).collect();
+                     cycle.push(child);
+                     return Ok(format!("non-progress cycle: prefix {}; cycle {}\n",
+                         path_to(root, child, &parent).join(" -> "), cycle.join(" -> ")));
+                 }
+                 Some(_) => {}
+                 None => {
+                     color.insert(child, 1);
+                     stack.push((child, children(child).into_iter()));
+                 }
+             }
+         }
+     }
+     Ok(format!("no unsafe state, nonterminal sink or non-progress cycle within supplied graph: {} reachable states\n", parent.len()))
+ }
+
+ fn path_to<'a>(root: &'a str, mut state: &'a str, parent: &BTreeMap<&'a str, &'a str>) -> Vec<&'a str> {
+     let mut path = vec![state];
+     while state != root {
+         state = parent[state];
+         path.push(state);
+     }
+     path.reverse();
+     path
+ }
+
 fn main() -> ExitCode {
     let args = std::env::args_os()
         .skip(1)
@@ -67,18 +160,18 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if !args.is_empty() {
+    if !args.is_empty() && args != ["--liveness"] {
         eprintln!("unexpected arguments");
         return ExitCode::from(2);
     }
     let result = input::text(io::stdin().lock(), 1024 * 1024)
         .map_err(|error| format!("stdin: {error}"))
-        .and_then(|input| run(&input, &args));
+        .and_then(|input| if args.is_empty() { run(&input, &args) } else { liveness(&input) });
     match result {
         Ok(output) => {
             use std::io::Write;
             match std::io::stdout().lock().write_all(output.as_bytes()) {
-                Ok(()) => ExitCode::SUCCESS,
+                Ok(()) => { if !args.is_empty() && !output.starts_with("no unsafe state,") { ExitCode::from(1) } else { ExitCode::SUCCESS } },
                 Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("stdout: {error}");
@@ -102,6 +195,19 @@ mod tests {
             run(include_str!("../examples/input.txt"), &[]).unwrap(),
             "unsafe: idle -> waiting -> corrupt\n"
         );
+    }
+    #[test]
+    fn liveness_cases() {
+        assert_eq!(liveness("start a\nedge a b\nterminal b").unwrap(),
+            "no unsafe state, nonterminal sink or non-progress cycle within supplied graph: 2 reachable states\n");
+        assert_eq!(liveness("start a\nedge a b").unwrap(), "deadlock: a -> b\n");
+        assert_eq!(liveness("start a\nedge a b\nedge b b\nprogress a").unwrap(),
+            "non-progress cycle: prefix a -> b; cycle b -> b\n");
+        assert!(liveness("start a\nedge a b\nedge b a\nprogress a").unwrap().starts_with("no unsafe state,"));
+        assert!(liveness("start a\nterminal a\nedge x x").unwrap().starts_with("no unsafe state,"));
+        assert!(liveness("start a\nterminal a\nedge a a").is_err());
+        assert_eq!(liveness("start a\nedge a b\nunsafe b").unwrap(), "unsafe: a -> b\n");
+        assert!(liveness("start a\nedge a b\nedge b c\nedge c b\nedge c d\nterminal d").unwrap().contains("cycle b -> c -> b"));
     }
     #[test]
     fn rejects_bad_input() {
