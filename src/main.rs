@@ -277,6 +277,57 @@ mod tests {
             }
         }
     }
+
+    // Model two actors incrementing a shared counter. Each actor has a
+    // program counter and private snapshot. No simultaneous memory access
+    // is required: a stale snapshot can violate the application invariant.
+    #[test]
+    fn logical_race_in_serialized_read_modify_write() {
+        #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+        struct State {
+            pc: [u8; 2],
+            snapshot: [u8; 2],
+            value: u8,
+        }
+        fn graph(atomic: bool) -> String {
+            let initial = State { pc: [0, 0], snapshot: [0, 0], value: 0 };
+            let mut ids = BTreeMap::from([(initial, 0usize)]);
+            let mut queue = VecDeque::from([initial]);
+            let mut graph = String::from("start s0\n");
+            while let Some(state) = queue.pop_front() {
+                let id = ids[&state];
+                if state.pc == [2, 2] {
+                    graph.push_str(&format!("terminal s{id}\n"));
+                    if state.value != 2 {
+                        graph.push_str(&format!("unsafe s{id}\n"));
+                    }
+                }
+                for actor in 0..2 {
+                    if state.pc[actor] == 2 { continue; }
+                    let mut next = state;
+                    if atomic {
+                        next.value += 1;
+                        next.pc[actor] = 2;
+                    } else if state.pc[actor] == 0 {
+                        next.snapshot[actor] = state.value;
+                        next.pc[actor] = 1;
+                    } else {
+                        next.value = state.snapshot[actor] + 1;
+                        next.pc[actor] = 2;
+                    }
+                    let next_id = ids.len();
+                    let child = *ids.entry(next).or_insert_with(|| {
+                        queue.push_back(next);
+                        next_id
+                    });
+                    graph.push_str(&format!("edge s{id} s{child}\n"));
+                }
+            }
+            graph
+        }
+        assert!(liveness(&graph(false)).unwrap().starts_with("unsafe:"));
+        assert!(liveness(&graph(true)).unwrap().starts_with("no unsafe state,"));
+    }
     #[test]
     fn rejects_bad_input() {
         assert!(run("edge a b", &[]).is_err());
