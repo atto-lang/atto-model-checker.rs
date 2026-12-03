@@ -14,12 +14,36 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - name: Record toolchain and revision
+      - name: Record toolchain and verify exact revision
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain)"
           rustc --version
           cargo --version
           git rev-parse HEAD
+      - name: Deterministic abstract mailbox exploration
+        run: node formal/mailbox_schedule_model.mjs
+      - name: Install solver
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends z3
+      - name: Verify formal transition obligations and negative controls
+        run: |
+          set -euo pipefail
+          z3 -version
+          python3 - <<'PY'
+          import subprocess
+          for path, expected in [
+              ("formal/mailbox_rank.smt2", ["unsat"] * 5 + ["sat"]),
+              ("formal/execution_budget_u64.smt2", ["unsat", "sat", "sat", "unsat", "sat"]),
+          ]:
+              output = subprocess.check_output(["z3", path], text=True, timeout=30).split()
+              if output != expected:
+                  raise SystemExit(f"{path}: unexpected solver results {output}")
+              print(path, output)
+          PY
       - name: Debug tests
         run: cargo test --locked --all-targets
       - name: Release tests
