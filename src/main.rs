@@ -172,7 +172,9 @@ fn main() -> ExitCode {
             use std::io::Write;
             match std::io::stdout().lock().write_all(output.as_bytes()) {
                 Ok(()) => { if !args.is_empty() && !output.starts_with("no unsafe state,") { ExitCode::from(1) } else { ExitCode::SUCCESS } },
-                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                    if args.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(2) }
+                },
                 Err(error) => {
                     eprintln!("stdout: {error}");
                     ExitCode::from(2)
@@ -208,6 +210,72 @@ mod tests {
         assert!(liveness("start a\nterminal a\nedge a a").is_err());
         assert_eq!(liveness("start a\nedge a b\nunsafe b").unwrap(), "unsafe: a -> b\n");
         assert!(liveness("start a\nedge a b\nedge b c\nedge c b\nedge c d\nterminal d").unwrap().contains("cycle b -> c -> b"));
+    }
+
+    // Exhaust all three-state directed graphs, progress masks and sink policies.
+    // Independent oracle uses transitive closure rather than DFS.
+    #[test]
+    fn exhaustive_three_state_oracle() {
+        let names = ["a", "b", "c"];
+        for mask in 0u16..512 {
+            let mut edge = [[false; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    edge[i][j] = mask & (1 << (i * 3 + j)) != 0;
+                }
+            }
+            let mut reach = edge;
+            for k in 0..3 {
+                for i in 0..3 {
+                    for j in 0..3 {
+                        let via = reach[i][k] && reach[k][j];
+                        reach[i][j] |= via;
+                    }
+                }
+            }
+            for progress_mask in 0u8..8 {
+                for allow_sinks in [false, true] {
+                    let mut input = String::from("start a\n");
+                    let mut deadlock = false;
+                    let mut cycle = edge;
+                    for i in 0..3 {
+                        let p = progress_mask & (1 << i) != 0;
+                        if p {
+                            input.push_str(&format!("progress {}\n", names[i]));
+                        }
+                        if !edge[i].iter().any(|&v| v) {
+                            if allow_sinks {
+                                input.push_str(&format!("terminal {}\n", names[i]));
+                            } else if i == 0 || reach[0][i] {
+                                deadlock = true;
+                            }
+                        }
+                        for j in 0..3 {
+                            if edge[i][j] {
+                                input.push_str(&format!("edge {} {}\n", names[i], names[j]));
+                            }
+                            if p || progress_mask & (1 << j) != 0 {
+                                cycle[i][j] = false;
+                            }
+                        }
+                    }
+                    for k in 0..3 {
+                        for i in 0..3 {
+                            for j in 0..3 {
+                                let via = cycle[i][k] && cycle[k][j];
+                                cycle[i][j] |= via;
+                            }
+                        }
+                    }
+                    let cyclic = (0..3).any(|i| (i == 0 || reach[0][i]) && cycle[i][i]);
+                    let result = liveness(&input).unwrap();
+                    let expected = if deadlock { "deadlock:" } else if cyclic {
+                        "non-progress cycle:"
+                    } else { "no unsafe state," };
+                    assert!(result.starts_with(expected), "{input}: {result}");
+                }
+            }
+        }
     }
     #[test]
     fn rejects_bad_input() {
