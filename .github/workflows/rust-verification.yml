@@ -46,6 +46,7 @@ jobs:
               ("formal/native_stack_floor_u64.smt2", ["unsat"] * 4 + ["sat"] * 2),
               ("formal/forge_shared_dispatch_fuel.smt2", ["unsat"] * 3 + ["sat"]),
               ("formal/carrier_quota_identity.smt2", ["unsat"] * 3 + ["sat"]),
+              ("formal/cancellation_retirement_gate.smt2", ["unsat"] * 4 + ["sat"] * 2),
               ("formal/execution_budget_u64.smt2", ["unsat", "sat", "sat", "unsat", "sat"]),
           ]:
               output = subprocess.check_output(["z3", path], text=True, timeout=30).split()
