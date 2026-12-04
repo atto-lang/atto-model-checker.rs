@@ -26,7 +26,9 @@ jobs:
           cargo --version
           git rev-parse HEAD
       - name: Deterministic abstract mailbox exploration
-        run: node formal/mailbox_schedule_model.mjs
+        run: |
+          node formal/mailbox_schedule_model.mjs
+          node formal/lifetime_fuel_replay.mjs
       - name: Install solver
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends z3
       - name: Verify formal transition obligations and negative controls
@@ -37,6 +39,7 @@ jobs:
           import subprocess
           for path, expected in [
               ("formal/mailbox_rank.smt2", ["unsat"] * 5 + ["sat"]),
+              ("formal/lifetime_fuel_conservation.smt2", ["unsat"] * 4 + ["sat"]),
               ("formal/execution_budget_u64.smt2", ["unsat", "sat", "sat", "unsat", "sat"]),
           ]:
               output = subprocess.check_output(["z3", path], text=True, timeout=30).split()
