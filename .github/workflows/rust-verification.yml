@@ -31,6 +31,7 @@ jobs:
           node formal/lifetime_fuel_replay.mjs
           node formal/cancellation_retirement_model.mjs
           node formal/actor_stack_multi_root.mjs
+          node formal/actor_stack_migration_model.mjs
       - name: Install solver
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends z3
       - name: Verify formal transition obligations and negative controls
