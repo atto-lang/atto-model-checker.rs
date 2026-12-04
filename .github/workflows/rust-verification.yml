@@ -42,6 +42,7 @@ jobs:
               ("formal/mailbox_rank.smt2", ["unsat"] * 5 + ["sat"]),
               ("formal/lifetime_fuel_conservation.smt2", ["unsat"] * 4 + ["sat"]),
               ("formal/call_depth_slots_i32.smt2", ["unsat"] * 4 + ["sat"]),
+              ("formal/native_stack_floor_u64.smt2", ["unsat"] * 4 + ["sat"] * 2),
               ("formal/forge_shared_dispatch_fuel.smt2", ["unsat"] * 3 + ["sat"]),
               ("formal/execution_budget_u64.smt2", ["unsat", "sat", "sat", "unsat", "sat"]),
           ]:
