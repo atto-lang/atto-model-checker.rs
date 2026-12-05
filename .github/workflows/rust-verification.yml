@@ -24,21 +24,22 @@ jobs:
           test -z "$(git status --porcelain)"
           rustc --version
           cargo --version
-          git rev-parse HEAD
+          git log -1 --format='SOURCE_HEAD_TREE %H %T'
       - name: Deterministic abstract mailbox exploration
         run: |
-          node formal/mailbox_schedule_model.mjs
-          node formal/lifetime_fuel_replay.mjs
-          node formal/cancellation_retirement_model.mjs
-          node formal/actor_stack_multi_root.mjs
-          node formal/actor_stack_migration_model.mjs
+          set -euo pipefail
+          timeout 120s node formal/mailbox_schedule_model.mjs
+          timeout 120s node formal/lifetime_fuel_replay.mjs
+          timeout 120s node formal/cancellation_retirement_model.mjs
+          timeout 120s node formal/actor_stack_multi_root.mjs
+          timeout 120s node formal/actor_stack_migration_model.mjs
       - name: Install solver
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends z3
       - name: Verify formal transition obligations and negative controls
         run: |
           set -euo pipefail
           z3 -version
-          python3 - <<'PY'
+          python3 -I - <<'PY'
           import subprocess
           for path, expected in [
               ("formal/mailbox_rank.smt2", ["unsat"] * 5 + ["sat"]),
@@ -52,9 +53,10 @@ jobs:
               ("formal/callback_receipt_rank.smt2", ["unsat"] * 5 + ["sat"] * 2),
               ("formal/execution_budget_u64.smt2", ["unsat", "sat", "sat", "unsat", "sat"]),
           ]:
-              output = subprocess.check_output(["z3", path], text=True, timeout=30).split()
-              if output != expected:
-                  raise SystemExit(f"{path}: unexpected solver results {output}")
+              result = subprocess.run(["z3", "-smt2", path], capture_output=True, text=True, timeout=30, check=True)
+              output = result.stdout.splitlines()
+              if result.stderr or output != expected:
+                  raise SystemExit(f"{path}: invalid solver receipt: stdout={result.stdout!r}, stderr={result.stderr!r}")
               print(path, output)
           PY
       - name: Debug tests
