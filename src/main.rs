@@ -278,6 +278,90 @@ mod tests {
         }
     }
 
+    // Validate witness content, not merely the result category. Enumerate
+    // all graphs, every valid subset of terminal sinks, progress and unsafe masks.
+    #[test]
+    fn exhaustive_three_state_witnesses() {
+        let names = ["a", "b", "c"];
+        let mut cases = 0;
+        for mask in 0u16..512 {
+            let edge: [[bool; 3]; 3] = std::array::from_fn(|i|
+                std::array::from_fn(|j| mask & (1 << (i * 3 + j)) != 0));
+            let sinks = (0..3).fold(0u8, |m, i|
+                if edge[i].iter().any(|&x| x) { m } else { m | (1 << i) });
+            let mut reach = edge;
+            for k in 0..3 { for i in 0..3 { for j in 0..3 {
+                let via = reach[i][k] && reach[k][j];
+                reach[i][j] |= via;
+            }}}
+            let reachable = |i: usize| i == 0 || reach[0][i];
+            for terminal in 0u8..8 {
+                if terminal & !sinks != 0 { continue; }
+                for progress in 0u8..8 {
+                    let mut cycle = edge;
+                    for i in 0..3 { for j in 0..3 {
+                        if progress & ((1 << i) | (1 << j)) != 0 {
+                            cycle[i][j] = false;
+                        }
+                    }}
+                    for k in 0..3 { for i in 0..3 { for j in 0..3 {
+                        let via = cycle[i][k] && cycle[k][j];
+                        cycle[i][j] |= via;
+                    }}}
+                    for unsafe_mask in 0u8..8 {
+                        let mut input = String::from("start a\n");
+                        for i in 0..3 {
+                            for (label, bits) in [("terminal", terminal), ("progress", progress), ("unsafe", unsafe_mask)] {
+                                if bits & (1 << i) != 0 {
+                                    input.push_str(&format!("{label} {}\n", names[i]));
+                                }
+                            }
+                            for j in 0..3 {
+                                if edge[i][j] { input.push_str(&format!("edge {} {}\n", names[i], names[j])); }
+                            }
+                        }
+                        let unsafe_reachable = (0..3).any(|i| reachable(i) && unsafe_mask & (1 << i) != 0);
+                        let deadlock = (0..3).any(|i| reachable(i) && sinks & (1 << i) != 0 && terminal & (1 << i) == 0);
+                        let cyclic = (0..3).any(|i| reachable(i) && cycle[i][i]);
+                        let result = liveness(&input).unwrap();
+                        let path = |s: &str| -> Vec<usize> {
+                            let p: Vec<_> = s.trim_end().split(" -> ").map(|name|
+                                names.iter().position(|&n| n == name).expect("unknown witness vertex")).collect();
+                            assert!(!p.is_empty());
+                            assert!(p.windows(2).all(|w| edge[w[0]][w[1]]), "{input}: {result}");
+                            p
+                        };
+                        if unsafe_reachable {
+                            let p = path(result.strip_prefix("unsafe: ").expect("unsafe witness"));
+                            assert_eq!(p[0], 0);
+                            assert_ne!(unsafe_mask & (1 << *p.last().unwrap()), 0);
+                        } else if deadlock {
+                            let p = path(result.strip_prefix("deadlock: ").expect("deadlock witness"));
+                            assert_eq!(p[0], 0);
+                            let end = 1 << *p.last().unwrap();
+                            assert_ne!(sinks & end, 0);
+                            assert_eq!(terminal & end, 0);
+                        } else if cyclic {
+                            let (prefix, loop_text) = result.strip_prefix("non-progress cycle: prefix ")
+                                .expect("cycle witness").split_once("; cycle ").expect("cycle separator");
+                            let p = path(prefix);
+                            let c = path(loop_text);
+                            assert_eq!(p[0], 0);
+                            assert_eq!(p.last(), c.first());
+                            assert!(c.len() >= 2 && c.first() == c.last());
+                            assert!(c.iter().all(|&i| progress & (1 << i) == 0));
+                        } else {
+                            let count = (0..3).filter(|&i| reachable(i)).count();
+                            assert_eq!(result, format!("no unsafe state, nonterminal sink or non-progress cycle within supplied graph: {count} reachable states\n"));
+                        }
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 46_656);
+    }
+
     // Model two actors incrementing a shared counter. Each actor has a
     // program counter and private snapshot. No simultaneous memory access
     // is required: a stale snapshot can violate the application invariant.
