@@ -78,3 +78,126 @@ Run applicable locked Rust tests, formatting and strict lint checks; record actu
 ### AI agent instructions
 
 Read [organization AGENTS.md](https://github.com/atto-lang/.github/blob/main/AGENTS.md) and local instructions; inspect current main and competing/legacy PRs. Stack dependent work, resolve conflicts semantically, and requalify changed trees. Use scoped draft PRs with evidence and explicit blockers. Alternate private CI requires independently authorized exact source/destination transfer and verified tree identity, never cross-org credentials. Do not bypass review or branch protections. Update this plan with exact evidence and next smallest independently testable slice.
+
+<!-- atto-cli-bootstrap:begin -->
+
+## AttoLang CLI component
+
+AttoLang protocol and state-machine model checking CLI.
+
+### Responsibilities
+
+Validate bounded actor protocols, lifecycle and concurrency properties.
+
+### Command-line interface
+
+Target launcher interface:
+
+```bash
+atto model-check --help
+```
+
+Command availability depends on implementation,
+launcher registration and release qualification.
+
+### Architecture requirements
+
+- All user-facing executables must be written in Rust.
+- Use flags-2-env for command-line argument parsing.
+- Maintain a versioned .cli-flags.toml.
+- Use atto-cli-core.rs for shared CLI infrastructure.
+- Support independent installation and versioning.
+- Support delegation from the canonical atto launcher.
+- Preserve argument ordering, boundaries and exit codes.
+- Do not require Python for CLI execution.
+- Preserve explicit error handling.
+- Reject unsupported operations instead of silently succeeding.
+
+### Installation and distribution
+
+Qualified components should support:
+
+- Atto managed component catalogs.
+- Versioned HTTPS release archives.
+- Homebrew, where an approved package exists.
+- Local Rust source builds.
+
+Installation instructions must distinguish available
+release channels from planned distribution methods.
+
+### Testing and conformance
+
+Maintain appropriate:
+
+- Rust unit tests.
+- Integration tests.
+- CLI argument parsing tests.
+- Positive and negative acceptance tests.
+- Property-based tests.
+- Direct executable conformance tests.
+- Launcher-mediated conformance tests.
+- Cross-backend equivalence tests.
+- Formal models and verification where applicable.
+
+Tests must distinguish:
+
+- PASSED
+- FAILED
+- UNSUPPORTED
+- NOT_EXECUTED
+- INCONCLUSIVE
+
+A source-only check, skipped test or zero-step CI
+workflow does not establish executable conformance.
+
+### Repository metadata
+
+| Property | Desired value |
+| --- | --- |
+| Repository | atto-lang/atto-model-checker.rs |
+| Language | Rust |
+| Category | formal-verification |
+| Homepage | https://atto-lang.github.io |
+| Topics | atto-lang, rust, cli, developer-tools, formal-verification |
+
+### Related repositories
+
+- [AttoLang](https://github.com/atto-lang)
+- [atto-cli](https://github.com/atto-lang/atto-cli)
+- [atto-cli-core.rs](https://github.com/atto-lang/atto-cli-core.rs)
+- [atto-spec](https://github.com/atto-lang/atto-spec)
+- [atto-cli-spec.md](https://github.com/atto-lang/atto-cli-spec.md)
+- [atto-cli-conformance](https://github.com/atto-lang/atto-cli-conformance)
+- [atto-platform-conformance](https://github.com/atto-lang/atto-platform-conformance)
+- [atto-tooling-conformance](https://github.com/atto-lang/atto-tooling-conformance)
+- [atto-formal-verification](https://github.com/atto-lang/atto-formal-verification)
+- [flags-2-env](https://github.com/flags-2-env/flags-2-env)
+
+### Implementation status
+
+Consult the repository implementation, exact-commit
+test evidence and qualified release catalog.
+
+This documentation does not independently establish
+feature availability or backend parity.
+
+<!-- atto-cli-bootstrap:end -->
+
+## Explicit monotone wait dependencies (experimental)
+
+Use `cargo run --locked -- --wait-dependencies`. Declare each participant
+exactly once with `node ID` (waiter), `external ID` (unverified environment
+completion), or `settled ID` (already complete). Each `alt OWNER DEP ...`
+is one conjunction of prerequisites; repeated distinct alternatives for an
+owner are OR choices. An empty alternative is an independently enabled
+completion. An undeclared identity, duplicate record, or exceeded bound is
+invalid. Waiters without alternatives have no modeled completion.
+
+The analyzer reports possible completion using known modeled transitions,
+external-dependent completion, or unresolved even if all external nodes
+settle. Exit 0 means all nodes have possible completion in the known model,
+1 means at least one conditional/unresolved dependency, 2 means invalid
+input or I/O error. These are monotone one-shot abstractions: no scheduler
+fairness, recurring capacity, cancellation retirement, source completeness,
+or actual runtime deadlock claim. Bound: 4096 nodes, 16384 alternatives,
+65536 prerequisite occurrences, and the existing 1 MiB input cap.

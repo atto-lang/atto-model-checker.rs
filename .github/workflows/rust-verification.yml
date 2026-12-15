@@ -28,6 +28,7 @@ jobs:
       - name: Deterministic abstract mailbox exploration
         run: |
           set -euo pipefail
+          timeout 120s node formal/wait-dependency-worklist.mjs
           timeout 120s node formal/mailbox_schedule_model.mjs
           timeout 120s node formal/lifetime_fuel_replay.mjs
           timeout 120s node formal/cancellation_retirement_model.mjs
@@ -47,6 +48,7 @@ jobs:
           python3 -I - <<'PY'
           import subprocess
           for path, expected in [
+              ("formal/wait-dependency-closure.smt2", ["unsat"] * 3 + ["sat"] * 2),
               ("formal/mailbox_rank.smt2", ["unsat"] * 5 + ["sat"]),
               ("formal/lifetime_fuel_conservation.smt2", ["unsat"] * 4 + ["sat"]),
               ("formal/call_depth_slots_i32.smt2", ["unsat"] * 4 + ["sat"]),
