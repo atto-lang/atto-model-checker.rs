@@ -1,0 +1,71 @@
+name: Rust verification
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - 'dev/**'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record toolchain and verify exact revision
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain)"
+          rustc --version
+          cargo --version
+          git log -1 --format='SOURCE_HEAD_TREE %H %T'
+      - name: Deterministic abstract mailbox exploration
+        run: |
+          set -euo pipefail
+          timeout 120s node formal/wait-dependency-worklist.mjs
+          timeout 120s node formal/mailbox_schedule_model.mjs
+          timeout 120s node formal/lifetime_fuel_replay.mjs
+          timeout 120s node formal/cancellation_retirement_model.mjs
+          timeout 120s node formal/actor_stack_multi_root.mjs
+          timeout 120s node formal/actor_stack_migration_model.mjs
+          test "$(git hash-object formal/pin-receipt-migration.mjs)" = 674c2eebf1f9bcd2ec3e48d1fa22ad184f1bf346
+          timeout 120s node formal/pin-receipt-migration.mjs
+          test "$(git hash-object formal/pooled-actor-lifecycle.mjs)" = 81a17cd701cb30371a9bd3ba423e5d85ee909d61
+          timeout 120s node formal/pooled-actor-lifecycle.mjs
+      - name: Install solver
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends z3
+      - name: Verify formal transition obligations and negative controls
+        run: |
+          set -euo pipefail
+          z3 -version
+          python3 -I - <<'PY'
+          import subprocess
+          for path, expected in [
+              ("formal/wait-dependency-closure.smt2", ["unsat"] * 3 + ["sat"] * 2),
+              ("formal/mailbox_rank.smt2", ["unsat"] * 5 + ["sat"]),
+              ("formal/lifetime_fuel_conservation.smt2", ["unsat"] * 4 + ["sat"]),
+              ("formal/call_depth_slots_i32.smt2", ["unsat"] * 4 + ["sat"]),
+              ("formal/native_stack_floor_u64.smt2", ["unsat"] * 4 + ["sat"] * 2),
+              ("formal/forge_shared_dispatch_fuel.smt2", ["unsat"] * 3 + ["sat"]),
+              ("formal/carrier_quota_identity.smt2", ["unsat"] * 3 + ["sat"]),
+              ("formal/cancellation_retirement_gate.smt2", ["unsat"] * 4 + ["sat"] * 2),
+              ("formal/dual_fuel_dispatch_admission.smt2", ["unsat"] * 4 + ["sat"]),
+              ("formal/callback_receipt_rank.smt2", ["unsat"] * 5 + ["sat"] * 2),
+              ("formal/execution_budget_u64.smt2", ["unsat", "sat", "sat", "unsat", "sat"]),
+          ]:
+              result = subprocess.run(["z3", "-smt2", path], capture_output=True, text=True, timeout=30, check=True)
+              output = result.stdout.splitlines()
+              if result.stderr or output != expected:
+                  raise SystemExit(f"{path}: invalid solver receipt: stdout={result.stdout!r}, stderr={result.stderr!r}")
+              print(path, output)
+          PY
+      - name: Debug tests
+        run: cargo test --locked --all-targets
+      - name: Release tests
+        run: cargo test --locked --release --all-targets
