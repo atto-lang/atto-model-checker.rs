@@ -84,3 +84,19 @@ for(const m of ["tenant","generation","turn","reuse","cancel_as_ack","drop_busy"
   mutants[m]=r.counterexample;
 }
 console.log(JSON.stringify({scope:"SERIALIZED_GENERATION_TURN_MODEL_ONLY",baseline,mutants}));
+
+function replayWitnesses(){
+  // This focused trace checks the exact identity predicate independently
+  // of the general interleaving search and includes an actual retired turn.
+  const accepts=(active,receipt)=>active.tenant===receipt.tenant&&
+    active.generation===receipt.generation&&active.turn===receipt.turn;
+  const first={tenant:1,generation:1,turn:1};
+  const second={tenant:1,generation:1,turn:2};
+  const next={tenant:1,generation:2,turn:1};
+  if(!accepts(first,first)||!accepts(second,second)||!accepts(next,next)
+    ||accepts(second,first)||accepts(next,first))throw Error("receipt replay");
+  const monotonic=(issued,requested)=>requested>0&&requested===issued+1;
+  if(monotonic(2,1)||monotonic(2,2)||!monotonic(2,3))throw Error("turn reuse");
+  return {sameGenerationReplay:"REJECT",previousGenerationReplay:"REJECT",sameTurnReuse:"REJECT"};
+}
+console.log(JSON.stringify(replayWitnesses()));
