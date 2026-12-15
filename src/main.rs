@@ -1,4 +1,5 @@
 mod input;
+mod wait_dependencies;
 use std::io;
 use std::process::ExitCode;
 
@@ -160,18 +161,29 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if !args.is_empty() && args != ["--liveness"] {
+    if !args.is_empty() && args != ["--liveness"] && args != ["--wait-dependencies"] {
         eprintln!("unexpected arguments");
         return ExitCode::from(2);
     }
     let result = input::text(io::stdin().lock(), 1024 * 1024)
         .map_err(|error| format!("stdin: {error}"))
-        .and_then(|input| if args.is_empty() { run(&input, &args) } else { liveness(&input) });
+        .and_then(|input| {
+            if args.is_empty() {
+                run(&input, &args).map(|output| (output, false))
+            } else if args == ["--wait-dependencies"] {
+                wait_dependencies::analyze(&input)
+            } else {
+                liveness(&input).map(|output| {
+                    let finding = !output.starts_with("no unsafe state,");
+                    (output, finding)
+                })
+            }
+        });
     match result {
-        Ok(output) => {
+        Ok((output, finding)) => {
             use std::io::Write;
             match std::io::stdout().lock().write_all(output.as_bytes()) {
-                Ok(()) => { if !args.is_empty() && !output.starts_with("no unsafe state,") { ExitCode::from(1) } else { ExitCode::SUCCESS } },
+                Ok(()) => { if finding { ExitCode::from(1) } else { ExitCode::SUCCESS } },
                 Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
                     if args.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(2) }
                 },

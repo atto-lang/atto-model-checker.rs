@@ -182,3 +182,22 @@ This documentation does not independently establish
 feature availability or backend parity.
 
 <!-- atto-cli-bootstrap:end -->
+
+## Explicit monotone wait dependencies (experimental)
+
+Use `cargo run --locked -- --wait-dependencies`. Declare each participant
+exactly once with `node ID` (waiter), `external ID` (unverified environment
+completion), or `settled ID` (already complete). Each `alt OWNER DEP ...`
+is one conjunction of prerequisites; repeated distinct alternatives for an
+owner are OR choices. An empty alternative is an independently enabled
+completion. An undeclared identity, duplicate record, or exceeded bound is
+invalid. Waiters without alternatives have no modeled completion.
+
+The analyzer reports possible completion using known modeled transitions,
+external-dependent completion, or unresolved even if all external nodes
+settle. Exit 0 means all nodes have possible completion in the known model,
+1 means at least one conditional/unresolved dependency, 2 means invalid
+input or I/O error. These are monotone one-shot abstractions: no scheduler
+fairness, recurring capacity, cancellation retirement, source completeness,
+or actual runtime deadlock claim. Bound: 4096 nodes, 16384 alternatives,
+65536 prerequisite occurrences, and the existing 1 MiB input cap.
