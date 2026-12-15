@@ -1,0 +1,41 @@
+; Monotone positive conjunction and alternative clauses.
+; Abstract Boolean facts, not runtime scheduling.
+(set-logic QF_UF)
+(declare-const a Bool)
+(declare-const b Bool)
+(declare-const aa Bool)
+(declare-const bb Bool)
+(declare-const unknown Bool)
+(define-fun ready ((x Bool) (y Bool) (z Bool)) Bool (or (and x y) z))
+; Increasing known facts cannot disable a completion clause.
+(push)
+(assert (and (=> a aa) (=> b bb) (ready a b unknown)))
+(assert (not (ready aa bb unknown)))
+(check-sat)
+(pop)
+; Increasing the seed from false to true cannot remove a possible completion.
+(push)
+(assert (ready a b false))
+(assert (not (ready a b true)))
+(check-sat)
+(pop)
+; A conjunction cannot be satisfied with a missing prerequisite.
+(push)
+(assert (and a (not b) (not unknown)))
+(assert (ready a b unknown))
+(check-sat)
+(pop)
+; Counterexample: treating a conjunction as a disjunction.
+(push)
+(assert (and a (not b) (not unknown)))
+(assert (or a b unknown))
+(assert (not (ready a b unknown)))
+(check-sat)
+(pop)
+; Counterexample: treating the external event as already settled.
+(push)
+(assert (and (not a) (not b)))
+(assert (ready a b true))
+(assert (not (ready a b false)))
+(check-sat)
+(pop)
