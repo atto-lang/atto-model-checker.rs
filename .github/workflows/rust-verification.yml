@@ -38,6 +38,8 @@ jobs:
           timeout 120s node formal/pin-receipt-migration.mjs
           test "$(git hash-object formal/pooled-actor-lifecycle.mjs)" = 81a17cd701cb30371a9bd3ba423e5d85ee909d61
           timeout 120s node formal/pooled-actor-lifecycle.mjs
+          timeout 120s node formal/pooled-actor-inflight-retirement.mjs
+          timeout 120s node formal/generation-turn-retirement.mjs
       - name: Install solver
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends z3
       - name: Verify formal transition obligations and negative controls
@@ -47,6 +49,7 @@ jobs:
           python3 -I - <<'PY'
           import subprocess
           for path, expected in [
+              ("formal/generation-turn-retirement.smt2", ["unsat"] * 6 + ["sat"] * 2),
               ("formal/wait-dependency-closure.smt2", ["unsat"] * 3 + ["sat"] * 2),
               ("formal/mailbox_rank.smt2", ["unsat"] * 5 + ["sat"]),
               ("formal/lifetime_fuel_conservation.smt2", ["unsat"] * 4 + ["sat"]),
