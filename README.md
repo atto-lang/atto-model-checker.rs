@@ -79,6 +79,52 @@ Run applicable locked Rust tests, formatting and strict lint checks; record actu
 
 Read [organization AGENTS.md](https://github.com/atto-lang/.github/blob/main/AGENTS.md) and local instructions; inspect current main and competing/legacy PRs. Stack dependent work, resolve conflicts semantically, and requalify changed trees. Use scoped draft PRs with evidence and explicit blockers. Alternate private CI requires independently authorized exact source/destination transfer and verified tree identity, never cross-org credentials. Do not bypass review or branch protections. Update this plan with exact evidence and next smallest independently testable slice.
 
+## Actor models
+
+`cargo run --locked -- --actors < examples/actors/stale-till.actors` runs a small
+actor model through every possible schedule and prints the shortest one that
+breaks an invariant.
+
+```text
+actors 1
+actor Till concurrent        # or serial; optional: mailbox N (512)
+  var balance 1              # sealed state, whole numbers
+  var paid 0
+  receive customer           # the message
+    let seen balance         # a local; it survives an await
+    await                    # other receives may run here
+    if seen > 0
+      set balance seen - 1
+      set paid paid + 1
+    end
+  end
+mail Till 1                  # waiting when the model starts
+mail Till 2
+invariant Till.balance + Till.paid == 1
+```
+
+Other instructions are `send ACTOR VALUE`, `fail`, `may-fail` and `else`.
+Invariants see committed state only.
+
+| Setting | Meaning |
+|---|---|
+| `publish at-commit` | Default, the rule in atto-spec chapter 18. `publish immediate` shows what goes wrong otherwise |
+| `commit at-await` | Default: an `await` commits state and mail. `commit at-end` is an alternative for serial actors only |
+| `cancel any` | Any suspended receive may be cancelled at any time |
+| `states N` | Stop after N states (200,000). An unfinished search is an error, never a pass |
+
+`--check-swaps` also runs every pair of independent steps in both orders and
+stops if they disagree. Two steps are independent when no actor is touched by
+both; a send touches its target.
+
+The rules are those proved about in `lean/actors` in atto-formal-verification.
+The model is written by hand. Nothing checks that it matches an `.atto` program,
+and a result covers only the starting mail given. A refused send continues with
+the next instruction. Child tasks, timers, restart limits and copies versus
+moves are not modelled.
+
+Exit codes: 0 holds, 1 broken, 2 bad input or unfinished.
+
 <!-- atto-cli-bootstrap:begin -->
 
 ## AttoLang CLI component

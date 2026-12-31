@@ -1,0 +1,15 @@
+actors 1
+# Both halves in one turn. A failure in the middle undoes both.
+actor Bank serial
+  var a 10
+  var b 0
+  receive amount
+    await
+    set a a - amount
+    may-fail
+    set b b + amount
+  end
+mail Bank 10
+mail Bank 10
+cancel any
+invariant Bank.a + Bank.b == 10

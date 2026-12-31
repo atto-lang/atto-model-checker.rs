@@ -1,0 +1,22 @@
+actors 1
+# Control: mail leaves at the send, so a failed turn sends 5 and the next sends it again.
+publish immediate
+actor Producer serial
+  var next 5
+  receive m
+    send Sink next
+    set next next + 1
+    may-fail
+  end
+actor Sink concurrent
+  var last 4
+  var repeated 0
+  receive n
+    if n <= last
+      set repeated 1
+    end
+    set last n
+  end
+mail Producer 1
+mail Producer 2
+invariant Sink.repeated == 0

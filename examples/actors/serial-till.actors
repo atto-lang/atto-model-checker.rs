@@ -1,0 +1,16 @@
+actors 1
+# The same code as a serial actor: nothing runs during the await.
+actor Till serial
+  var balance 1
+  var paid 0
+  receive customer
+    let seen balance
+    await
+    if seen > 0
+      set balance seen - 1
+      set paid paid + 1
+    end
+  end
+mail Till 1
+mail Till 2
+invariant Till.balance + Till.paid == 1

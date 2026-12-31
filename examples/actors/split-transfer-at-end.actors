@@ -1,0 +1,15 @@
+actors 1
+# The same actor if a serial receive committed only when it ends.
+commit at-end
+cancel any
+actor Bank serial
+  var a 10
+  var b 0
+  receive amount
+    set a a - amount
+    await
+    may-fail
+    set b b + amount
+  end
+mail Bank 10
+invariant Bank.a + Bank.b == 10

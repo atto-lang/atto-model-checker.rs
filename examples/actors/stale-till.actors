@@ -1,0 +1,16 @@
+actors 1
+# Reads the balance, awaits, then pays from what it read.
+actor Till concurrent
+  var balance 1
+  var paid 0
+  receive customer
+    let seen balance
+    await
+    if seen > 0
+      set balance seen - 1
+      set paid paid + 1
+    end
+  end
+mail Till 1
+mail Till 2
+invariant Till.balance + Till.paid == 1

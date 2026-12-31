@@ -68,3 +68,21 @@ fn rejects_oversized_standard_input_before_parsing() {
         "input exceeds 1048576 bytes",
     );
 }
+
+#[test]
+fn actor_models() {
+    let broken = include_str!("../examples/actors/split-transfer.actors");
+    check(
+        &["--actors"],
+        broken,
+        1,
+        "BROKEN: Bank.a + Bank.b == 10\nshortest schedule, 3 steps:\n  1. Bank starts message 10\n  2. Bank sets a = 0\n  3. Bank awaits as receive #0 (state and mail commit)\n",
+    );
+    check(
+        &["--actors"],
+        include_str!("../examples/actors/serial-till.actors"),
+        0,
+        "HOLDS in every schedule of this model: 11 states\n",
+    );
+    check(&["--actors"], "actors 1\nnope", 2, "line 2: unknown record nope");
+}

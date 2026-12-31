@@ -1,3 +1,4 @@
+mod actors;
 mod input;
 mod wait_dependencies;
 use std::io;
@@ -161,7 +162,8 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if !args.is_empty() && args != ["--liveness"] && args != ["--wait-dependencies"] {
+    if !args.is_empty() && args != ["--liveness"] && args != ["--wait-dependencies"]
+        && args != ["--actors"] && args != ["--actors", "--check-swaps"] {
         eprintln!("unexpected arguments");
         return ExitCode::from(2);
     }
@@ -172,6 +174,8 @@ fn main() -> ExitCode {
                 run(&input, &args).map(|output| (output, false))
             } else if args == ["--wait-dependencies"] {
                 wait_dependencies::analyze(&input)
+            } else if args[0] == "--actors" {
+                actors::check(&input, args.len() == 2)
             } else {
                 liveness(&input).map(|output| {
                     let finding = !output.starts_with("no unsafe state,");
