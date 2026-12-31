@@ -1,7 +1,7 @@
 //! Every schedule of a small actor model.
 //!
-//! The rules match `lean/actors/AttoActors/Machine.lean` in
-//! atto-formal-verification, with one addition: mailboxes have a size here, so
+//! The rules match `formal/verification/lean/actors/AttoActors/Machine.lean` in
+//! atto-spec, with one addition: mailboxes have a size here, so
 //! a send is admitted or refused by what is really queued and reserved.
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;

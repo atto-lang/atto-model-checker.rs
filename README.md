@@ -117,7 +117,7 @@ Invariants see committed state only.
 stops if they disagree. Two steps are independent when no actor is touched by
 both; a send touches its target.
 
-The rules are those proved about in `lean/actors` in atto-formal-verification.
+The rules are those proved about in `formal/verification/lean/actors` in atto-spec.
 The model is written by hand. Nothing checks that it matches an `.atto` program,
 and a result covers only the starting mail given. A refused send continues with
 the next instruction. Child tasks, timers, restart limits and copies versus
