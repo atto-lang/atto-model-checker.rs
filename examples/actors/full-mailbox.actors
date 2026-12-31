@@ -1,0 +1,22 @@
+actors 1
+# Room is reserved at the send, so two producers cannot overfill one slot.
+actor A serial
+  var sent 0
+  receive m
+    send Sink m
+    may-fail
+  end
+actor B serial
+  var sent 0
+  receive m
+    send Sink m
+  end
+actor Sink serial mailbox 1
+  var got 0
+  receive m
+    set got got + 1
+  end
+mail A 1
+mail A 2
+mail B 3
+invariant Sink.got <= 3
