@@ -136,6 +136,7 @@ pub enum Broken {
     SortByQueue,
     SharedRoom,
     NormalFirst,
+    RestartAcceptsAll,
 }
 
 /// Each broken rule, and the setting that must notice it.
@@ -166,6 +167,7 @@ const BROKEN: &[(&str, Broken, usize)] = &[
     ("sort-by-queue", Broken::SortByQueue, 3),
     ("shared-room", Broken::SharedRoom, 0),
     ("normal-first", Broken::NormalFirst, 0),
+    ("restart-accepts-all", Broken::RestartAcceptsAll, 2),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -192,6 +194,8 @@ struct State {
     /// Urgent messages started in a row while normal mail could start.
     count: u8,
     running: Option<Receive>,
+    /// Failed and not yet running again. Mail still arrives.
+    down: bool,
     suspended: Vec<Receive>,
     /// Sends with a reserved place whose sender has not committed.
     open: Vec<u8>,
@@ -217,6 +221,7 @@ enum Step {
     Resume(usize),
     Finish,
     Fail,
+    Recover,
     Upgrade,
     Switch,
     RollBack,
@@ -371,6 +376,9 @@ impl Search<'_> {
     /// Steps the runtime takes by itself. The rest come from outside.
     fn own_steps(&self, s: &State) -> Vec<Step> {
         let mut out = Vec::new();
+        if s.down {
+            return vec![Step::Recover];
+        }
         if s.running.is_some() {
             out.push(Step::Finish);
             return out;
@@ -424,7 +432,10 @@ impl Search<'_> {
 
     fn admits(&self, s: &State, kind: u8) -> bool {
         let reads = self.set.kinds[kind as usize].reads;
-        if !reads[s.code] || (s.upgrading && !reads[1]) {
+        let unchecked = s.down && self.is(Broken::RestartAcceptsAll);
+        if unchecked {
+            // Falls through to the check for room.
+        } else if !reads[s.code] || (s.upgrading && !reads[1]) {
             return false;
         }
         let queue = self.queue_of(kind, s.code);
@@ -484,6 +495,7 @@ impl Search<'_> {
                 s.finished += receive.mail.len() as u8;
             }
             Step::Fail => self.restart(&mut s),
+            Step::Recover => s.down = false,
             Step::Upgrade => {
                 s.upgrades -= 1;
                 s.upgrading = true;
@@ -551,6 +563,7 @@ impl Search<'_> {
 
     fn restart(&self, s: &mut State) {
         s.failures -= 1;
+        s.down = true;
         let running = s.running.take().expect("a running receive");
         if self.is(Broken::BatchRunsAgain) {
             let queue = self.queue_of(running.mail[0].kind, s.code);
@@ -598,6 +611,7 @@ impl Search<'_> {
             queues: Default::default(),
             count: 0,
             running: None,
+            down: false,
             suspended: vec![],
             open: vec![],
             sends: self.set.sends,
