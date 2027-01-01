@@ -125,6 +125,31 @@ moves are not modelled.
 
 Exit codes: 0 holds, 1 broken, 2 bad input or unfinished.
 
+## Mailbox model: batch receive and urgent mail
+
+`cargo run --locked --release -- --mail-queues` tries every order of sends, receives,
+batches, failures and one hot upgrade for one actor with urgent mail. It reads no input. The
+rules are in atto-spec: batch receive and urgent mail v1, and chapters 18 and 27.
+
+It checks that:
+
+- each queue keeps its order, and no accepted message is lost without a report or starts twice;
+- normal mail starts after at most the allowed number of urgent messages in a row, also across
+  restarts and upgrades;
+- each message runs on code that can read it, and old and new code never overlap;
+- the actor never gets stuck while mail or an upgrade waits.
+
+Add the name of a rule to break it and see the fewest steps that go wrong, for example
+`--mail-queues restart-resets-count`. Any unknown name lists them all. A test requires all 14
+to be noticed.
+
+Each setting is small: at most 6 messages and 2 overlapping receives, with a limit of 1 or 2
+urgent messages in a row. One setting uses the real limit of 8 with 13 messages. This is a
+bounded search, not a proof, and it does not check any compiler or runtime. Tasks, timers,
+`durable` actors and the contents of state are not modelled.
+
+Exit codes: 0 holds, 1 broken, 2 bad arguments or unfinished.
+
 <!-- atto-cli-bootstrap:begin -->
 
 ## AttoLang CLI component

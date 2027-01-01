@@ -1,5 +1,6 @@
 mod actors;
 mod input;
+mod mail_queues;
 mod wait_dependencies;
 use std::io;
 use std::process::ExitCode;
@@ -162,6 +163,18 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.first().is_some_and(|arg| arg == "--mail-queues") {
+        return match mail_queues::report(&args[1..]) {
+            Ok((output, finding)) => {
+                print!("{output}");
+                ExitCode::from(finding as u8)
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(2)
+            }
+        };
+    }
     if !args.is_empty() && args != ["--liveness"] && args != ["--wait-dependencies"]
         && args != ["--actors"] && args != ["--actors", "--check-swaps"] {
         eprintln!("unexpected arguments");
