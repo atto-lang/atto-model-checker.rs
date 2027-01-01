@@ -137,6 +137,7 @@ pub enum Broken {
     SharedRoom,
     NormalFirst,
     RestartAcceptsAll,
+    SwitchResetsCount,
 }
 
 /// Each broken rule, and the setting that must notice it.
@@ -168,6 +169,7 @@ const BROKEN: &[(&str, Broken, usize)] = &[
     ("shared-room", Broken::SharedRoom, 0),
     ("normal-first", Broken::NormalFirst, 0),
     ("restart-accepts-all", Broken::RestartAcceptsAll, 2),
+    ("switch-resets-count", Broken::SwitchResetsCount, 3),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -594,6 +596,9 @@ impl Search<'_> {
     fn switch(&self, s: &mut State) {
         s.upgrading = false;
         s.code = 1;
+        if self.is(Broken::SwitchResetsCount) {
+            s.count = 0;
+        }
         let mut mail: Vec<Mail> = s.queues.iter_mut().flat_map(std::mem::take).collect();
         if !self.is(Broken::SortByQueue) {
             mail.sort_unstable_by_key(|m| m.number);

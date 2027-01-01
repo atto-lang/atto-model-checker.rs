@@ -140,7 +140,7 @@ It checks that:
 - the actor never gets stuck while mail or an upgrade waits.
 
 Add the name of a rule to break it and see the fewest steps that go wrong, for example
-`--mail-queues restart-resets-count`. Any unknown name lists them all. A test requires all 15
+`--mail-queues restart-resets-count`. Any unknown name lists them all. A test requires all 16
 to be noticed.
 
 Each setting is small: at most 6 messages and 2 overlapping receives, with a limit of 1 or 2
