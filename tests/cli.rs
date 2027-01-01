@@ -86,3 +86,23 @@ fn actor_models() {
     );
     check(&["--actors"], "actors 1\nnope", 2, "line 2: unknown record nope");
 }
+
+#[test]
+fn mail_queues() {
+    check(
+        &["--mail-queues", "sort-by-queue"],
+        "",
+        1,
+        "broken: upgrade, other queues: message 1 started before older mail of its queue
+  send urgent
+  deliver urgent as message 0
+  send becomes-urgent
+  deliver becomes-urgent as message 1
+  upgrade
+  switch
+  start
+",
+    );
+    check(&["--mail-queues", "no-such-rule"], "", 2, "unknown rule to break");
+    check(&["--mail-queues", "shared-room", "x"], "", 2, "at most one rule");
+}
