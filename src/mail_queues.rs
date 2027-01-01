@@ -237,9 +237,9 @@ struct Totals {
 struct Search<'a> {
     set: &'a Setting,
     broken: Option<Broken>,
-    /// Alternative to the accepted text: urgent mail both versions can read
-    /// keeps running on the old code while old mail is left in either queue.
-    urgent_in_drain: bool,
+    /// The answer that was not chosen: during an upgrade, urgent mail that both
+    /// versions can read waits for the new code even while old normal mail is left.
+    hold_urgent: bool,
 }
 
 impl Search<'_> {
@@ -275,7 +275,7 @@ impl Search<'_> {
                     .any(|k| self.old_only(*k) && self.queue_of(*k, s.code) == l)
         };
         let old_in = |l: usize| open_old(l) || s.queues[l].iter().any(|m| self.old_only(m.kind));
-        if open_old(queue) || (self.urgent_in_drain && queue == URGENT && old_in(NORMAL)) {
+        if open_old(queue) || (!self.hold_urgent && queue == URGENT && old_in(NORMAL)) {
             return waiting.len();
         }
         waiting
@@ -710,7 +710,7 @@ pub fn report(args: &[String]) -> Result<(String, bool), String> {
         _ => return Err("expected at most one rule to break".into()),
     };
     for set in settings {
-        match (Search { set, broken, urgent_in_drain: false }).run()? {
+        match (Search { set, broken, hold_urgent: false }).run()? {
             Ok(totals) => writeln!(
                 out,
                 "holds: {} ({} states; at most {} normal messages started while an urgent one waited)",
@@ -733,15 +733,11 @@ pub fn report(args: &[String]) -> Result<(String, bool), String> {
 mod tests {
     use super::*;
 
-    fn search(
-        set: &Setting,
-        broken: Option<Broken>,
-        urgent_in_drain: bool,
-    ) -> Result<Totals, Found> {
+    fn search(set: &Setting, broken: Option<Broken>, hold_urgent: bool) -> Result<Totals, Found> {
         Search {
             set,
             broken,
-            urgent_in_drain,
+            hold_urgent,
         }
         .run()
         .expect("a finished search")
@@ -752,13 +748,13 @@ mod tests {
         std::thread::scope(|scope| {
             for set in SETTINGS {
                 scope.spawn(move || {
-                    for urgent_in_drain in [false, true] {
-                        if urgent_in_drain && !set.upgrade {
+                    for hold_urgent in [false, true] {
+                        if hold_urgent && !set.upgrade {
                             continue;
                         }
-                        match search(set, None, urgent_in_drain) {
+                        match search(set, None, hold_urgent) {
                             Ok(t) => println!(
-                                "{} (urgent in drain: {urgent_in_drain}): {} states, overtaken {}",
+                                "{} (urgent held: {hold_urgent}): {} states, overtaken {}",
                                 set.name, t.states, t.overtaken
                             ),
                             Err(f) => panic!("{}: {} {:#?}", set.name, f.problem, f.steps),
@@ -788,7 +784,7 @@ mod tests {
     /// Ten normal messages wait, the last one only for the old code, and one
     /// urgent message that both versions can read.
     #[test]
-    fn urgent_mail_waits_for_old_normal_mail_in_an_upgrade() {
+    fn urgent_mail_need_not_wait_for_old_normal_mail() {
         let set = Setting {
             name: "drain",
             kinds: &[PUBLISH, ACK, OLD_PUBLISH],
@@ -802,10 +798,10 @@ mod tests {
             failures: 0,
             upgrade: true,
         };
-        let overtaken = |urgent_in_drain| match search(&set, None, urgent_in_drain) {
+        let overtaken = |hold_urgent| match search(&set, None, hold_urgent) {
             Ok(totals) => totals.overtaken,
             Err(found) => panic!("{} {:?}", found.problem, found.steps),
         };
-        assert_eq!((overtaken(false), overtaken(true)), (10, 0));
+        assert_eq!((overtaken(false), overtaken(true)), (0, 10));
     }
 }
