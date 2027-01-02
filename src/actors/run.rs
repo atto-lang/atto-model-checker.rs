@@ -5,6 +5,8 @@
 use super::{Await, Expr, Interrupt, Model, Op, Part, Place, Target, Waits};
 
 pub(super) const MAX_INTERNAL: usize = 10_000;
+/// The number of the first text that a run puts together.
+const JOINED: i64 = 1 << 40;
 /// Actors that one run may have.
 const MAX_ACTORS: usize = 64;
 /// Stand for the printed text and the set of actors among what a step touches.
@@ -102,7 +104,7 @@ pub(super) struct Actor {
     /// It takes no more mail.
     sealed: bool,
     /// Its start hook has succeeded once.
-    ready: bool,
+    pub ready: bool,
     args: Mail,
     live: Values,
     pub committed: Values,
@@ -132,13 +134,15 @@ pub(super) enum Label {
     Finish(usize),
     Restart(usize),
     GiveUp(usize),
+    /// The time for the cleanup before a restart is over.
+    Expire(usize),
 }
 
 impl Label {
     fn actor(self) -> usize {
         match self {
             Label::Start(a) | Label::Resume(a, _) | Label::Cancel(a, _) | Label::Run(a, _) => a,
-            Label::Finish(a) | Label::Restart(a) | Label::GiveUp(a) => a,
+            Label::Finish(a) | Label::Restart(a) | Label::GiveUp(a) | Label::Expire(a) => a,
         }
     }
 }
@@ -176,7 +180,8 @@ pub(super) fn eval(expr: &Expr, reads: &Reads) -> Result<i64, Fault> {
                 "+" => a.checked_add(b).ok_or(Fault::Overflow)?,
                 "-" => a.checked_sub(b).ok_or(Fault::Overflow)?,
                 "*" => a.checked_mul(b).ok_or(Fault::Overflow)?,
-                "%" if b == 0 => return Err(Fault::ZeroDivisor),
+                "%" | "/" if b == 0 => return Err(Fault::ZeroDivisor),
+                "/" => a.checked_div(b).ok_or(Fault::Overflow)?,
                 "%" => a.checked_rem(b).ok_or(Fault::Overflow)?,
                 "==" => (a == b) as i64,
                 "!=" => (a != b) as i64,
@@ -191,7 +196,7 @@ pub(super) fn eval(expr: &Expr, reads: &Reads) -> Result<i64, Fault> {
 
 enum Next {
     Write(usize, i64),
-    Send(usize, Mail),
+    Send(usize, Mail, Option<usize>),
     Print(String),
     Stop(usize),
     SealNewest(usize),
@@ -199,6 +204,7 @@ enum Next {
     Fork(usize, usize, u32),
     Await(Wait, Interrupt),
     CancelTasks(u32),
+    CancelTask(u32),
     MayFail,
     End(Outcome),
     /// Runs on without any effect.
@@ -211,13 +217,55 @@ impl Model {
     /// The actor that `target` stands for.
     fn target(&self, target: &Target, actors: &[usize], reads: &Reads) -> Result<usize, Fault> {
         let Some(number) = &target.number else {
-            return Ok(self.first[target.def].expect("an actor that exists from the start"));
+            let first = target.def.and_then(|def| self.first[def]);
+            return Ok(first.expect("an actor that exists from the start"));
         };
         let at = usize::try_from(eval(number, reads)?).map_err(|_| Fault::Panic)?;
         match actors.get(at) {
-            Some(def) if *def == target.def => Ok(at),
+            Some(def) if target.def.is_none_or(|wanted| wanted == *def) => Ok(at),
             _ => Err(Fault::Panic),
         }
+    }
+
+    fn joined(&self, parts: &[Part], reads: &Reads) -> Result<String, Fault> {
+        let mut text = String::new();
+        for part in parts {
+            match part {
+                Part::Text(t) => text += t,
+                Part::Number(e) => text += &eval(e, reads)?.to_string(),
+                Part::Bool(e) => {
+                    text += if eval(e, reads)? != 0 {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                }
+                Part::Word(e) => {
+                    let number = eval(e, reads)?;
+                    let joined = self.joined.borrow();
+                    let at = number
+                        .checked_sub(JOINED)
+                        .and_then(|at| usize::try_from(at).ok());
+                    match at.and_then(|at| joined.get(at)).or(self.texts.get(&number)) {
+                        Some(t) => text += t,
+                        None => text += &format!("<text {number}>"),
+                    }
+                }
+            }
+        }
+        Ok(text)
+    }
+    /// The number of a text. Equal texts have the same one.
+    fn number_of(&self, text: String) -> i64 {
+        let mut joined = self.joined.borrow_mut();
+        *self
+            .known
+            .borrow_mut()
+            .entry(text)
+            .or_insert_with_key(|text| {
+                joined.push(text.clone());
+                JOINED + joined.len() as i64 - 1
+            })
     }
 
     /// Follows everything that only this frame can see to the next thing that has
@@ -329,6 +377,15 @@ impl Model {
                     (Outcome::Thrown(values), None) => {
                         return Ok(Some(Next::End(Outcome::Thrown(values))));
                     }
+                    // The first value says that it was cancelled, and did not fail.
+                    (Outcome::Cancelled, Some((to, slots))) => {
+                        frame.pc = *to;
+                        let mut values = vec![0; slots.len()];
+                        if let Some(first) = values.first_mut() {
+                            *first = 2;
+                        }
+                        (values, slots)
+                    }
                     (Outcome::Panicked | Outcome::Cancelled, _) => return Err(Fault::Panic),
                 };
                 for (slot, value) in slots.iter().zip(values) {
@@ -358,27 +415,15 @@ impl Model {
                 return Ok(None);
             }
             Op::Set(var, e) => Next::Write(*var, value(e)?),
-            Op::Send(to, values) => {
+            Op::Send(to, values, answer) => {
                 let to = target(to)?;
-                Next::Send(to, all(values)?)
+                Next::Send(to, all(values)?, *answer)
             }
-            Op::Print(parts) => {
-                let mut text = String::new();
-                for part in parts {
-                    match part {
-                        Part::Text(t) => text += t,
-                        Part::Number(e) => text += &value(e)?.to_string(),
-                        Part::Bool(e) => text += if value(e)? != 0 { "true" } else { "false" },
-                        Part::Word(e) => {
-                            let number = value(e)?;
-                            match self.texts.get(&number) {
-                                Some(t) => text += t,
-                                None => text += &format!("<text {number}>"),
-                            }
-                        }
-                    }
-                }
-                Next::Print(text)
+            Op::Print(parts) => Next::Print(self.joined(parts, &reads)?),
+            Op::Join(slot, parts) => {
+                let number = self.number_of(self.joined(parts, &reads)?);
+                frame.locals[*slot] = number;
+                return Ok(None);
             }
             Op::Spawn(slot, def, values) => {
                 if kinds.len() >= MAX_ACTORS {
@@ -390,6 +435,9 @@ impl Model {
             Op::Stop(t) => Next::Stop(target(t)?),
             Op::SealNewest(again) => Next::SealNewest(*again),
             Op::CancelTasks(scope) => Next::CancelTasks(*scope),
+            Op::CancelTask(slot) => {
+                Next::CancelTask(u32::try_from(locals[*slot]).map_err(|_| Fault::Panic)?)
+            }
             Op::Await(Await { waits, interrupt }) => {
                 let wait = match waits {
                     Waits::Nothing => Wait::Nothing,
@@ -573,6 +621,13 @@ impl Model {
                 if actor.phase == Phase::Deciding {
                     out.extend([Label::Restart(id), Label::GiveUp(id)]);
                 }
+                let cleans = |f: &Frame| f.closing.is_none() && f.interrupt == Interrupt::Keep;
+                if self.limited
+                    && matches!(actor.phase, Phase::Unwinding { .. })
+                    && actor.frames.iter().any(cleans)
+                {
+                    out.push(Label::Expire(id));
+                }
             }
             if self.cancel {
                 let can =
@@ -649,6 +704,7 @@ impl Model {
             Label::Finish(_) => format!("{who} has no mail left and ends"),
             Label::Restart(_) => format!("{who} restarts, because its failures were not close"),
             Label::GiveUp(_) => format!("{who} has failed too often and ends for good"),
+            Label::Expire(_) => format!("{who} has no more time for its cleanup"),
             Label::Resume(_, t) => format!("{who} resumes {}", named(t)),
             Label::Cancel(_, t) => format!("{who} loses {} to cancellation", named(t)),
             Label::Run(id, fails) => {
@@ -657,7 +713,7 @@ impl Model {
                     Next::Write(var, v) => {
                         format!("{who} sets {} = {v}", self.actors[actor.def].vars[var].0)
                     }
-                    Next::Send(t, v) => {
+                    Next::Send(t, v, _) => {
                         let refused = match self.admits(state, t) {
                             true => "",
                             false if state.actors[t].sealed => " (refused: stopped)",
@@ -680,6 +736,7 @@ impl Model {
                     }
                     Next::Fork(..) => format!("{who} starts a task in {}", frame(running)),
                     Next::CancelTasks(_) => format!("{who} cancels the tasks that are left"),
+                    Next::CancelTask(_) => format!("{who} cancels a task"),
                     Next::Await(..) => {
                         let commits = if self.commit_at_await {
                             " (state and mail commit)"
@@ -773,6 +830,11 @@ impl Turn<'_> {
                 model.begin(actor, true);
             }
             Label::GiveUp(_) => self.end_failed(),
+            Label::Expire(_) => {
+                self.rollback();
+                self.actor().frames.clear();
+                self.unwound();
+            }
             Label::Resume(_, wanted) => {
                 let others = state.actors.len();
                 let actor = self.actor();
@@ -814,9 +876,18 @@ impl Turn<'_> {
             Next::Endless | Next::TooMany => return None,
             Next::Write(var, value) => self.actor().live.vars[var] = value,
             Next::MayFail if !fails => {}
-            Next::Send(target, value) => {
+            Next::Send(target, value, answer) => {
                 self.touched.push(target);
-                if model.admits(&self.next, target) {
+                let to = &self.next.actors[target];
+                let refused = match (to.phase == Phase::Ended, to.sealed) {
+                    (true, _) => 3,
+                    (_, true) => 2,
+                    _ => i64::from(!model.admits(&self.next, target)),
+                };
+                if let Some(slot) = answer {
+                    frame.locals[slot] = refused;
+                }
+                if refused == 0 {
                     if model.at_commit && !self.of().at_once {
                         self.actor().staged.push((target, value));
                     } else {
@@ -866,6 +937,7 @@ impl Turn<'_> {
                 let id = frame.id;
                 self.cancel_tasks(id, Some(scope));
             }
+            Next::CancelTask(task) => self.cancel(task),
             Next::Await(wait, interrupt) => {
                 if model.commit_at_await {
                     self.commit();

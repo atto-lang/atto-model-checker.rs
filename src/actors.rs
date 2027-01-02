@@ -43,10 +43,11 @@ enum Part {
     Word(Expr),
 }
 
-/// The only actor of its kind, or the one with this number.
+/// The only actor of its kind, or the one with this number. Without a kind any
+/// actor will do.
 #[derive(Clone, Debug)]
 struct Target {
-    def: usize,
+    def: Option<usize>,
     number: Option<Expr>,
 }
 
@@ -101,8 +102,11 @@ enum Op {
     Let(usize, Expr),
     Set(usize, Expr),
     List(Place, Change),
-    Send(Target, Vec<Expr>),
+    /// The local gets why it was refused: 1 full, 2 stopping, 3 ended, or else 0.
+    Send(Target, Vec<Expr>, Option<usize>),
     Print(Vec<Part>),
+    /// Puts a text together and keeps its number.
+    Join(usize, Vec<Part>),
     Spawn(usize, usize, Vec<Expr>),
     /// Starts the code there as a task of a scope.
     Fork(usize, usize, u32),
@@ -114,6 +118,7 @@ enum Op {
     /// The result of a task that has ended.
     Take(usize, Vec<usize>, Other),
     CancelTasks(u32),
+    CancelTask(usize),
     /// A failure in this scope that nobody has taken.
     Hear(u32, Other),
     Handler(Option<(usize, usize)>),
@@ -163,6 +168,9 @@ struct Model {
     first: Vec<Option<usize>>,
     mail: Vec<(usize, Mail)>,
     texts: BTreeMap<i64, String>,
+    /// The numbers of all texts, also of those that a run has put together.
+    known: std::cell::RefCell<HashMap<String, i64>>,
+    joined: std::cell::RefCell<Vec<String>>,
     /// Report every text that a finished run can have printed.
     outputs: bool,
     invariants: Vec<Invariant>,
@@ -174,6 +182,8 @@ struct Model {
     fewer: bool,
     /// After more failures than this an actor may end for good.
     restarts: Option<u32>,
+    /// The time for the cleanup before a restart can run out.
+    limited: bool,
     states: usize,
 }
 
@@ -181,7 +191,8 @@ impl Model {
     fn broken(&self, state: &State) -> Result<Option<String>, String> {
         for invariant in &self.invariants {
             let each = state.actors.iter().enumerate();
-            let each = each.filter(|(_, a)| Some(a.def) == invariant.each);
+            // Its state means nothing before its start hook has set it.
+            let each = each.filter(|(_, a)| Some(a.def) == invariant.each && a.ready);
             let mut each: Vec<Option<usize>> = each.map(|(at, _)| Some(at)).collect();
             if invariant.each.is_none() {
                 each.push(None);
@@ -338,7 +349,9 @@ fn explore(
         }
     }
     if check_swaps {
-        text += &format!("{swaps} independent pairs swapped with the same result, {dependent} pairs left ordered\n");
+        text += &format!(
+            "{swaps} independent pairs swapped with the same result, {dependent} pairs left ordered\n"
+        );
     }
     Ok((text, false))
 }
@@ -400,7 +413,7 @@ mod tests {
         };
         let (mut swaps, mut compared) = (0, 0);
         for _ in 0..100 {
-            let mut input = String::from("actors 1\nstates 20000\nrestarts 1\n");
+            let mut input = String::from("actors 1\nstates 20000\nrestarts 1\ncleanup limit\n");
             input += if pick(4) == 0 {
                 "publish immediate\n"
             } else {
@@ -874,6 +887,93 @@ print \"undo\", x";
         // Not even for the rest, if it is in a cleanup.
         let panics = code.replace("await kept", "fail");
         assert_eq!(alone("concurrent", &panics), [r#""""#, r#""on ""#]);
+    }
+
+    #[test]
+    fn a_cleanup_before_a_restart_has_a_time_limit() {
+        let code = "if m == 2
+throw
+end
+await else undo
+give
+label undo
+print \"a\"
+await kept
+print \"b\"";
+        assert_eq!(alone("concurrent", code), [r#""""#, r#""ab""#]);
+        let input = format!(
+            "actors 1\noutputs\ncleanup limit\nactor A concurrent\nreceive m\n{code}\nend\nmail A 1\nmail A 2"
+        );
+        assert_eq!(outputs(&input), [r#""""#, r#""a""#, r#""ab""#]);
+    }
+
+    #[test]
+    fn a_cancelled_task_has_no_result() {
+        let code = "task a
+await else undo
+give 7
+label undo
+print \"undo \"
+quit
+end
+await
+cancel a
+await task a
+take a y else lost why
+print y, \" \"
+goto over
+label lost
+print \"why\", why, \" \"
+label over";
+        // It was cancelled before it began, while it waited, or too late.
+        let all = alone("serial", code);
+        for (printed, possible) in [
+            ("why2 7 ", true),
+            ("undo why2 why2 ", true),
+            ("7 7 ", true),
+            ("undo 7 7 ", false),
+        ] {
+            assert_eq!(
+                all.contains(&format!("{printed:?}")),
+                possible,
+                "{printed} {all:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_send_says_why_it_was_refused() {
+        let input = "actors 1
+outputs
+actor Main serial program
+receive start
+spawn a Worker
+try-send x Worker@a 1
+try-send y Worker@a 2
+stop @a
+try-send z Worker@a 3
+await done @a
+try-send w Worker@a 4
+print x, y, z, w
+end
+actor Worker serial mailbox 1 started
+receive m
+end
+mail Main 0";
+        // The first message may have left the mailbox before the second one.
+        assert_eq!(
+            outputs(input),
+            [r#""0023""#, r#""0033""#, r#""0123""#, r#""0133""#]
+        );
+    }
+
+    #[test]
+    fn texts_are_put_together() {
+        let code = "join a \"n\", m, bool m == 1
+join b text a, \"!\"
+join c \"n1true!\"
+print text b, b == c, 7 / m, \" \"";
+        assert_eq!(alone("serial", code), [r#""n1true!17 n2false!03 ""#]);
     }
 
     #[test]

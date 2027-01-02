@@ -103,19 +103,46 @@ mail Till 2
 invariant Till.balance + Till.paid == 1
 ```
 
-Other instructions are `send ACTOR VALUE, VALUE`, `fail`, `may-fail`, `else`,
-`label NAME` and `goto NAME`, `stop ACTOR`, `done ACTOR` (wait until it has ended),
-`drain` (wait until no other actor has anything left to do) and
-`print "text", VALUE, bool VALUE, text VALUE`. A message of several values is
-`receive a b`. After `receive`, `stopping` ... `end` runs before the actor ends.
-Invariants see committed state only.
+A message of several values is `receive a b`. `starting again a b` ... `end` before
+`receive` runs when the actor starts and after each restart (then `again` is 1).
+`stopping` ... `end` runs before it ends. Invariants see committed state only.
+
+| Instruction | Meaning |
+|---|---|
+| `let X VALUE`, `set VAR VALUE` | A local, and state |
+| `send A VALUE, VALUE` | A refused send does nothing |
+| `try-send X A VALUE, VALUE` | X says why it was refused: 1 full, 2 stopping, 3 ended, or else 0 |
+| `if`, `else`, `end`, `label L`, `goto L` | Branches and loops |
+| `await` | Other receives may run here. `await ready A`, `await done A`, `await task X` and `await tasks SCOPE` wait for something, `await drain` until no other actor has anything left to do |
+| `await ... else L`, `await ... kept` | Where a cancelled receive or task goes on with its cleanup, and a wait in that cleanup |
+| `fail`, `may-fail`, `throw VALUE, VALUE` | A panic runs no cleanup. An error does |
+| `quit` | The end of a cleanup after a cancellation |
+| `handler L X` | An error of the arithmetic goes to L. X is 1 for an overflow, 2 for a division by zero |
+| `print "text", VALUE, bool VALUE, text VALUE` | |
+| `join X "text", VALUE` | The number of the text put together, for `text X` |
+| `stop A`, `done A`, `drain` | End an actor, and short forms of two waits |
+
+**Lists.** `list N` is state, `new L VALUE, VALUE` a local one. `push L VALUE`,
+`put L POSITION, VALUE`, `pop L X`, `copy L FROM`, `L[POSITION]` and `L.size` work on both.
+
+**Tasks.** `task X SCOPE` ... `end` starts a task of this receive. It has copies of
+all locals. `give VALUES` or `throw VALUES` ends it. `take X a b else L c d` gets the result
+after `await task X`, or the error; for a cancelled task `c` is 2. `cancel X` and
+`cancel-tasks SCOPE` cancel, and `hear SCOPE else L c d` gets an error that nobody took.
+
+**Actors that are started.** With `actor NAME serial started` there is none at first.
+`spawn X NAME VALUE, VALUE` starts one and X is its number. `NAME@X` is that actor, for
+example in `send NAME@X 1`. `actor NAME serial program` is the code of `main`: it
+sends at once, and its failure ends the search as unfinished.
 
 | Setting | Meaning |
 |---|---|
 | `publish at-commit` | Default, the rule in atto-spec chapter 18. `publish immediate` shows what goes wrong otherwise |
 | `commit at-await` | Default: an `await` commits state and mail. `commit at-end` is an alternative for serial actors only |
 | `cancel any` | Any suspended receive may be cancelled at any time |
-| `restarts N` | An actor that fails more than N times ends the search as unfinished |
+| `restarts N` | After more than N failures of an actor the search looks at both: it ends for good, or its failures were far apart and it goes on. Without this setting it always goes on |
+| `cleanup limit` | The time for the cleanup before a restart can run out. What still waits is then dropped |
+| `fewer states` | Skip orders of steps that no other actor can notice. The outputs stay the same |
 | `outputs` | List every text that a finished run can have printed. May replace the invariant |
 | `text N "..."` | What `print text N` prints |
 | `states N` | Stop after N states (200,000). An unfinished search is an error, never a pass |
@@ -126,8 +153,9 @@ both; a send touches its target.
 
 The rules are those proved about in `formal/verification/lean/actors` in atto-spec.
 A result covers only the starting mail given. A refused send continues with the
-next instruction. Child tasks, the duration of timers, the end of an actor that
-fails too often and copies versus moves are not modelled.
+next instruction. Tasks, cleanup, start hooks and restarts are not in that proof: tests
+compare them with compiled programs. How long something takes, `task scope` and copies
+versus moves are not modelled.
 
 ### From a program
 

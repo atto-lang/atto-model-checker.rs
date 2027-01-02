@@ -36,7 +36,7 @@ const LEVELS: [&[&str]; 5] = [
     &["&&"],
     &["==", "!=", "<", "<=", ">", ">="],
     &["+", "-"],
-    &["*", "%"],
+    &["*", "/", "%"],
 ];
 
 /// What a name stands for.
@@ -216,6 +216,19 @@ impl ActorDef {
     fn exprs(&self, text: &str) -> Result<Vec<Expr>, String> {
         list(text).iter().map(|v| self.expr(v)).collect()
     }
+    fn parts(&self, text: &str) -> Result<Vec<Part>, String> {
+        let part = |part: &&str| {
+            if part.starts_with('"') {
+                return quoted(part).map(Part::Text);
+            }
+            match split(part) {
+                ("bool", e) => self.expr(e).map(Part::Bool),
+                ("text", e) => self.expr(e).map(Part::Word),
+                _ => self.expr(part).map(Part::Number),
+            }
+        };
+        list(text).iter().map(part).collect()
+    }
     /// The slot of a local, which the first use declares.
     fn slot(&mut self, text: &str) -> Result<usize, String> {
         let text = name(text)?;
@@ -279,7 +292,10 @@ impl Reader {
             Some((kind, number)) => (kind, Some(actor.expr(number)?)),
             None => (text, None),
         };
-        let def = self.id(kind)?;
+        let def = match kind {
+            "" => None,
+            kind => Some(self.id(kind)?),
+        };
         Ok(Target { def, number })
     }
     fn goto(&mut self, actor: &ActorDef, label: &str) -> Result<usize, String> {
@@ -354,11 +370,19 @@ impl Reader {
                 let slot = actor.slot(more)?;
                 Op::List(actor.place(first, false)?, Change::Pop(slot))
             }
-            "send" => {
+            "send" | "try-send" => {
+                let (answer, first, more) = match word {
+                    "send" => (None, first, more),
+                    _ => {
+                        let (to, values) = split(more);
+                        (Some(actor.slot(first)?), to, values)
+                    }
+                };
                 let target = self.target(actor, first)?;
                 let values = actor.exprs(more)?;
-                self.sends.push((self.line, target.def, values.len()));
-                Op::Send(target, values)
+                let def = target.def.ok_or("a send needs the kind of its actor")?;
+                self.sends.push((self.line, def, values.len()));
+                Op::Send(target, values, answer)
             }
             "spawn" => {
                 let (kind, values) = split(more);
@@ -366,18 +390,10 @@ impl Reader {
                 self.spawns.push((self.line, kind, values.len()));
                 Op::Spawn(actor.slot(first)?, kind, values)
             }
-            "print" => {
-                let part = |part: &&str| {
-                    if part.starts_with('"') {
-                        return quoted(part).map(Part::Text);
-                    }
-                    match split(part) {
-                        ("bool", e) => actor.expr(e).map(Part::Bool),
-                        ("text", e) => actor.expr(e).map(Part::Word),
-                        _ => actor.expr(part).map(Part::Number),
-                    }
-                };
-                Op::Print(list(rest).iter().map(part).collect::<Result<_, _>>()?)
+            "print" => Op::Print(actor.parts(rest)?),
+            "join" => {
+                let parts = actor.parts(more)?;
+                Op::Join(actor.slot(first)?, parts)
             }
             "label" => {
                 if self.labels.insert(name(rest)?, actor.code.len()).is_some() {
@@ -405,6 +421,7 @@ impl Reader {
             }
             "stop" => Op::Stop(self.target(actor, rest)?),
             "stop-newest" => Op::SealNewest(self.goto(actor, rest)?),
+            "cancel" => Op::CancelTask(actor.slot(rest)?),
             "cancel-tasks" => Op::CancelTasks(scope(rest)?),
             "done" => wait(Waits::Done(self.target(actor, rest)?)),
             "drain" => wait(Waits::Drain),
@@ -569,6 +586,8 @@ pub(super) fn parse(input: &str) -> Result<Model, String> {
         first: Vec::new(),
         mail: Vec::new(),
         texts: BTreeMap::new(),
+        known: Default::default(),
+        joined: Default::default(),
         outputs: false,
         invariants: Vec::new(),
         at_commit: true,
@@ -576,6 +595,7 @@ pub(super) fn parse(input: &str) -> Result<Model, String> {
         cancel: false,
         fewer: false,
         restarts: None,
+        limited: false,
         states: DEFAULT_STATES,
     };
     let mut pending = Vec::new();
@@ -637,6 +657,10 @@ pub(super) fn parse(input: &str) -> Result<Model, String> {
                 first.name
             ));
         }
+    }
+    for (number, text) in &model.texts {
+        let mut known = model.known.borrow_mut();
+        known.entry(text.clone()).or_insert(*number);
     }
     if pending.is_empty() && !model.outputs {
         return Err("nothing to check: add an invariant or outputs".into());
@@ -765,6 +789,7 @@ fn record(
                 return Err(format!("text {number} is declared twice"));
             }
         }
+        "cleanup" if rest == "limit" => model.limited = true,
         "restarts" => {
             model.restarts = Some(rest.parse().map_err(|_| "expected: restarts NUMBER")?);
         }
