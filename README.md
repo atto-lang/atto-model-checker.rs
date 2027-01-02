@@ -22,7 +22,7 @@ Run the tests with `cargo test --locked`.
 
 ## Current scope
 
-This is reachability checking of a finite graph. Generating schedules from Atto actors and temporal logic are future work.
+This is reachability checking of a finite graph. Temporal logic is future work.
 
 This project covers the scope proposed under `atto-model-check.rs`.
 
@@ -103,7 +103,11 @@ mail Till 2
 invariant Till.balance + Till.paid == 1
 ```
 
-Other instructions are `send ACTOR VALUE`, `fail`, `may-fail` and `else`.
+Other instructions are `send ACTOR VALUE, VALUE`, `fail`, `may-fail`, `else`,
+`label NAME` and `goto NAME`, `stop ACTOR`, `done ACTOR` (wait until it has ended),
+`drain` (wait until no other actor has anything left to do) and
+`print "text", VALUE, bool VALUE, text VALUE`. A message of several values is
+`receive a b`. After `receive`, `stopping` ... `end` runs before the actor ends.
 Invariants see committed state only.
 
 | Setting | Meaning |
@@ -111,6 +115,9 @@ Invariants see committed state only.
 | `publish at-commit` | Default, the rule in atto-spec chapter 18. `publish immediate` shows what goes wrong otherwise |
 | `commit at-await` | Default: an `await` commits state and mail. `commit at-end` is an alternative for serial actors only |
 | `cancel any` | Any suspended receive may be cancelled at any time |
+| `restarts N` | An actor that fails more than N times ends the search as unfinished |
+| `outputs` | List every text that a finished run can have printed. May replace the invariant |
+| `text N "..."` | What `print text N` prints |
 | `states N` | Stop after N states (200,000). An unfinished search is an error, never a pass |
 
 `--check-swaps` also runs every pair of independent steps in both orders and
@@ -118,10 +125,25 @@ stops if they disagree. Two steps are independent when no actor is touched by
 both; a send touches its target.
 
 The rules are those proved about in `formal/verification/lean/actors` in atto-spec.
-The model is written by hand. Nothing checks that it matches an `.atto` program,
-and a result covers only the starting mail given. A refused send continues with
-the next instruction. Child tasks, timers, restart limits and copies versus
-moves are not modelled.
+A result covers only the starting mail given. A refused send continues with the
+next instruction. Child tasks, the duration of timers, the end of an actor that
+fails too often and copies versus moves are not modelled.
+
+### From a program
+
+atto-source.cranelift makes such a model from a program, so nothing is written by
+hand:
+
+```bash
+orescranelift print-actor-model-v1 till.atto | atto-model-checker --actors
+```
+
+It refuses a program that the model cannot express. Its `docs/ACTOR_MODEL_V1.md`
+says what is covered. `examples/actors/compiled-till.actors` is such a model.
+
+`--actors --printed FILE` checks a real run instead: it exits with 0 if some
+schedule prints exactly the text in FILE, and with 1 if none does. That is how
+compiled programs are compared with their models.
 
 Exit codes: 0 holds, 1 broken, 2 bad input or unfinished.
 

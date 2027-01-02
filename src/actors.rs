@@ -3,7 +3,7 @@
 //! The rules match `formal/verification/lean/actors/AttoActors/Machine.lean` in
 //! atto-spec, with one addition: mailboxes have a size here, so
 //! a send is admitted or refused by what is really queued and reserved.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 const DEFAULT_STATES: usize = 200_000;
@@ -18,12 +18,30 @@ enum Expr {
     Binary(&'static str, Box<Expr>, Box<Expr>),
 }
 
+/// A piece of a printed text.
+#[derive(Clone, Debug)]
+enum Part {
+    Text(String),
+    Number(Expr),
+    Bool(Expr),
+    /// One of the numbered texts of the model.
+    Word(Expr),
+}
+
 #[derive(Clone, Debug)]
 enum Op {
     Let(usize, Expr),
     Set(usize, Expr),
-    Send(usize, Expr),
+    Send(usize, Vec<Expr>),
+    Print(Vec<Part>),
+    /// Takes no more mail. What was accepted is still handled.
+    Stop(usize),
     Await,
+    /// An await that lasts until the actor has ended.
+    Done(usize),
+    /// An await that lasts until no other actor has anything left to do.
+    Drain,
+    End,
     Fail,
     MayFail,
     UnlessJump(Expr, usize),
@@ -35,24 +53,51 @@ struct ActorDef {
     limit: usize,
     mailbox: usize,
     vars: Vec<(String, i64)>,
+    /// How many values a message has. They are the first locals.
+    values: usize,
     locals: Vec<String>,
     code: Vec<Op>,
+    /// Where the code that runs before the actor ends begins.
+    stopping: Option<usize>,
 }
+
+type Mail = Vec<i64>;
 
 struct Model {
     actors: Vec<ActorDef>,
-    mail: Vec<(usize, i64)>,
+    mail: Vec<(usize, Mail)>,
+    texts: BTreeMap<i64, String>,
+    /// Report every text that a finished run can have printed.
+    outputs: bool,
     invariants: Vec<(String, Expr)>,
     at_commit: bool,
     /// False keeps a serial receive's work private until the receive ends.
     commit_at_await: bool,
     cancel: bool,
+    /// How often an actor may fail before the search gives up.
+    restarts: Option<u32>,
     states: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Wait {
+    Nothing,
+    Done(usize),
+    Drain,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Life {
+    Open,
+    Closed,
+    Stopping,
+    Ended,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Frame {
     pc: usize,
+    wait: Wait,
     locals: Vec<i64>,
 }
 
@@ -63,11 +108,22 @@ struct Actor {
     running: Option<Frame>,
     parked: Vec<(u32, Frame)>,
     next_ticket: u32,
-    inbox: Vec<i64>,
-    staged: Vec<(usize, i64)>,
+    life: Life,
+    /// Counted only if the model limits it.
+    failures: u32,
+    inbox: Vec<Mail>,
+    staged: Vec<(usize, Mail)>,
 }
 
-type State = Vec<Actor>;
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct State {
+    actors: Vec<Actor>,
+    /// Printing is not undone when a turn fails.
+    printed: String,
+}
+
+/// Stands for the printed text among the actors that a step touches.
+const PRINTED: usize = usize::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Label {
@@ -75,12 +131,14 @@ enum Label {
     Resume(usize, u32),
     Cancel(usize, u32),
     Run(usize, bool),
+    Finish(usize),
 }
 
 impl Label {
     fn actor(self) -> usize {
         match self {
             Label::Start(a) | Label::Resume(a, _) | Label::Cancel(a, _) | Label::Run(a, _) => a,
+            Label::Finish(a) => a,
         }
     }
 }
@@ -191,6 +249,55 @@ fn expression(text: &str, resolve: &dyn Fn(&str) -> Option<Expr>) -> Result<Expr
     }
 }
 
+/// Cuts at the commas outside texts and parentheses.
+fn list(text: &str) -> Vec<&str> {
+    let (mut out, mut from, mut depth, mut quoted, mut escaped) = (vec![], 0, 0, false, false);
+    for (i, c) in text.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth -= 1,
+            ',' if !quoted && depth == 0 => {
+                out.push(text[from..i].trim());
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if !text.is_empty() {
+        out.push(text[from..].trim());
+    }
+    out
+}
+
+/// `"..."` with `\n`, `\"`, `\\` and `\h` for the `#` that starts a comment.
+fn quoted(text: &str) -> Result<String, String> {
+    let inner = text
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .ok_or("a text has no end")?;
+    let (mut out, mut chars) = (String::new(), inner.chars());
+    while let Some(c) = chars.next() {
+        out.push(match c {
+            '\\' => match chars.next() {
+                Some('n') => '\n',
+                Some('h') => '#',
+                Some(c @ ('"' | '\\')) => c,
+                _ => return Err("unknown escape in a text".into()),
+            },
+            '"' => return Err("a text ends early".into()),
+            c => c,
+        });
+    }
+    Ok(out)
+}
+
+fn numbers(text: &str) -> Option<Mail> {
+    list(text).iter().map(|v| v.parse().ok()).collect()
+}
+
 fn split(line: &str) -> (&str, &str) {
     let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     (word, rest.trim())
@@ -228,15 +335,21 @@ fn parse(input: &str) -> Result<Model, String> {
     let mut model = Model {
         actors: Vec::new(),
         mail: Vec::new(),
+        texts: BTreeMap::new(),
+        outputs: false,
         invariants: Vec::new(),
         at_commit: true,
         commit_at_await: true,
         cancel: false,
+        restarts: None,
         states: DEFAULT_STATES,
     };
     let mut pending = Vec::new();
     // Open `if` blocks: the jump to patch.
     let mut open: Vec<usize> = Vec::new();
+    let mut labels: BTreeMap<String, usize> = BTreeMap::new();
+    let mut gotos: Vec<(usize, usize, String)> = Vec::new();
+    let mut sends: Vec<(usize, usize, usize)> = Vec::new();
     let mut receiving = false;
     for &(line, text) in &lines[1..] {
         let (word, rest) = split(text);
@@ -282,16 +395,57 @@ fn parse(input: &str) -> Result<Model, String> {
                     "send" => {
                         let (target, value) = split(rest);
                         let target = *ids.get(target).ok_or(format!("unknown actor {target}"))?;
-                        Op::Send(target, expression(value, &resolve)?)
+                        let values: Vec<Expr> = list(value)
+                            .iter()
+                            .map(|v| expression(v, &resolve))
+                            .collect::<Result<_, _>>()?;
+                        sends.push((line, target, values.len()));
+                        Op::Send(target, values)
+                    }
+                    "print" => Op::Print(
+                        list(rest)
+                            .iter()
+                            .map(|part| {
+                                if part.starts_with('"') {
+                                    return quoted(part).map(Part::Text);
+                                }
+                                match split(part) {
+                                    ("bool", e) => expression(e, &resolve).map(Part::Bool),
+                                    ("text", e) => expression(e, &resolve).map(Part::Word),
+                                    _ => expression(part, &resolve).map(Part::Number),
+                                }
+                            })
+                            .collect::<Result<_, _>>()?,
+                    ),
+                    "label" => {
+                        if labels.insert(name(rest)?, actor.code.len()).is_some() {
+                            return Err(format!("label {rest} is declared twice"));
+                        }
+                        return Ok(());
+                    }
+                    "goto" => {
+                        gotos.push((line, actor.code.len(), name(rest)?));
+                        Op::Jump(usize::MAX)
                     }
                     "if" => {
                         open.push(actor.code.len());
                         Op::UnlessJump(expression(rest, &resolve)?, usize::MAX)
                     }
-                    "await" | "fail" | "may-fail" | "else" | "end" if !rest.is_empty() => {
+                    "stop" | "done" => {
+                        let target = *ids.get(rest).ok_or(format!("unknown actor {rest}"))?;
+                        if word == "stop" {
+                            Op::Stop(target)
+                        } else {
+                            Op::Done(target)
+                        }
+                    }
+                    "await" | "drain" | "fail" | "may-fail" | "else" | "end"
+                        if !rest.is_empty() =>
+                    {
                         return Err(format!("{word} takes nothing after it"));
                     }
                     "await" => Op::Await,
+                    "drain" => Op::Drain,
                     "fail" => Op::Fail,
                     "may-fail" => Op::MayFail,
                     "else" => {
@@ -311,7 +465,17 @@ fn parse(input: &str) -> Result<Model, String> {
                                 Op::UnlessJump(_, to) | Op::Jump(to) => *to = here,
                                 _ => unreachable!(),
                             },
-                            None => receiving = false,
+                            None => {
+                                receiving = false;
+                                actor.code.push(Op::End);
+                                for (line, at, label) in gotos.drain(..) {
+                                    let to = labels.get(&label).ok_or(format!(
+                                        "line {line} goes to unknown label {label}"
+                                    ))?;
+                                    actor.code[at] = Op::Jump(*to);
+                                }
+                                labels.clear();
+                            }
                         }
                         return Ok(());
                     }
@@ -344,8 +508,10 @@ fn parse(input: &str) -> Result<Model, String> {
                         limit,
                         mailbox,
                         vars: vec![],
+                        values: 0,
                         locals: vec![],
                         code: vec![],
+                        stopping: None,
                     });
                 }
                 "var" => {
@@ -362,24 +528,41 @@ fn parse(input: &str) -> Result<Model, String> {
                     actor.vars.push((var, value));
                 }
                 "receive" => {
-                    let payload = name(rest)?;
+                    let values: Vec<String> = rest
+                        .split_whitespace()
+                        .map(name)
+                        .collect::<Result<_, _>>()?;
+                    if values.is_empty() {
+                        return Err("expected: receive NAME...".into());
+                    }
                     let actor = model.actors.last_mut().ok_or("receive outside an actor")?;
                     if !actor.locals.is_empty() {
                         return Err("an actor has one receive".into());
                     }
-                    if actor.vars.iter().any(|(v, _)| *v == payload) {
-                        return Err(format!("{payload} is already a state variable"));
+                    for value in values {
+                        if actor.locals.contains(&value) || actor.vars.iter().any(|v| v.0 == value)
+                        {
+                            return Err(format!("{value} is declared twice"));
+                        }
+                        actor.locals.push(value);
                     }
-                    actor.locals.push(payload);
+                    actor.values = actor.locals.len();
+                    receiving = true;
+                }
+                "stopping" if rest.is_empty() => {
+                    let actor = model.actors.last_mut().ok_or("stopping outside an actor")?;
+                    if actor.code.is_empty() || actor.stopping.is_some() {
+                        return Err("stopping comes once, after receive".into());
+                    }
+                    actor.stopping = Some(actor.code.len());
                     receiving = true;
                 }
                 "mail" => {
                     let (target, value) = split(rest);
                     let target = *ids.get(target).ok_or(format!("unknown actor {target}"))?;
-                    model.mail.push((
-                        target,
-                        value.parse().map_err(|_| "expected: mail ACTOR NUMBER")?,
-                    ));
+                    let value = numbers(value).ok_or("expected: mail ACTOR NUMBER, ...")?;
+                    sends.push((line, target, value.len()));
+                    model.mail.push((target, value));
                 }
                 "invariant" => pending.push((line, rest.to_string())),
                 "publish" => {
@@ -397,6 +580,19 @@ fn parse(input: &str) -> Result<Model, String> {
                     }
                 }
                 "cancel" if rest == "any" => model.cancel = true,
+                "text" => {
+                    let (number, text) = split(rest);
+                    let number = number
+                        .parse()
+                        .map_err(|_| "expected: text NUMBER \"...\"")?;
+                    if model.texts.insert(number, quoted(text)?).is_some() {
+                        return Err(format!("text {number} is declared twice"));
+                    }
+                }
+                "restarts" => {
+                    model.restarts = Some(rest.parse().map_err(|_| "expected: restarts NUMBER")?);
+                }
+                "outputs" if rest.is_empty() => model.outputs = true,
                 "states" => {
                     model.states = rest
                         .parse()
@@ -422,8 +618,15 @@ fn parse(input: &str) -> Result<Model, String> {
                 .into(),
         );
     }
-    if pending.is_empty() {
-        return Err("nothing to check: add an invariant".into());
+    for (line, target, count) in sends {
+        let actor = &model.actors[target];
+        if actor.values != count {
+            let text = format!("a message to {} has {} values", actor.name, actor.values);
+            return Err(fail(line, text));
+        }
+    }
+    if pending.is_empty() && !model.outputs {
+        return Err("nothing to check: add an invariant or outputs".into());
     }
     for (line, text) in pending {
         let resolve = |n: &str| {
@@ -457,6 +660,13 @@ fn eval(expr: &Expr, state: &dyn Fn(usize, usize) -> i64, locals: &[i64]) -> Opt
         Expr::Number(n) => *n,
         Expr::State(actor, var) => state(*actor, *var),
         Expr::Local(slot) => locals[*slot],
+        // As in Atto, the right side counts only if the left does not decide.
+        Expr::Binary("&&", a, b) => {
+            (eval(a, state, locals)? != 0 && eval(b, state, locals)? != 0) as i64
+        }
+        Expr::Binary("||", a, b) => {
+            (eval(a, state, locals)? != 0 || eval(b, state, locals)? != 0) as i64
+        }
         Expr::Binary(op, a, b) => {
             let (a, b) = (eval(a, state, locals)?, eval(b, state, locals)?);
             match *op {
@@ -469,9 +679,7 @@ fn eval(expr: &Expr, state: &dyn Fn(usize, usize) -> i64, locals: &[i64]) -> Opt
                 "<" => (a < b) as i64,
                 "<=" => (a <= b) as i64,
                 ">" => (a > b) as i64,
-                ">=" => (a >= b) as i64,
-                "&&" => (a != 0 && b != 0) as i64,
-                _ => (a != 0 || b != 0) as i64,
+                _ => (a >= b) as i64,
             }
         }
     })
@@ -479,20 +687,24 @@ fn eval(expr: &Expr, state: &dyn Fn(usize, usize) -> i64, locals: &[i64]) -> Opt
 
 enum Next {
     Write(usize, i64),
-    Send(usize, i64),
-    Await,
+    Send(usize, Mail),
+    Print(String),
+    Stop(usize),
+    Await(Wait),
     MayFail,
     Fail,
     Done,
+    /// Runs on without any effect.
+    Endless,
 }
 
 /// Follows lets and jumps to the next thing that has an effect.
-fn advance(code: &[Op], frame: &mut Frame, live: &[i64]) -> Next {
+fn advance(code: &[Op], texts: &BTreeMap<i64, String>, frame: &mut Frame, live: &[i64]) -> Next {
     let mut budget = MAX_INTERNAL;
     loop {
         budget -= 1;
         if budget == 0 {
-            return Next::Fail;
+            return Next::Endless;
         }
         let Some(op) = code.get(frame.pc) else {
             return Next::Done;
@@ -511,8 +723,30 @@ fn advance(code: &[Op], frame: &mut Frame, live: &[i64]) -> Next {
             },
             Op::Jump(to) => frame.pc = *to,
             Op::Set(var, e) => return value(e).map_or(Next::Fail, |v| Next::Write(*var, v)),
-            Op::Send(target, e) => return value(e).map_or(Next::Fail, |v| Next::Send(*target, v)),
-            Op::Await => return Next::Await,
+            Op::Send(target, values) => {
+                let values: Option<Mail> = values.iter().map(value).collect();
+                return values.map_or(Next::Fail, |v| Next::Send(*target, v));
+            }
+            Op::Print(parts) => {
+                let text: Option<String> = parts
+                    .iter()
+                    .map(|part| match part {
+                        Part::Text(text) => Some(text.clone()),
+                        Part::Number(e) => value(e).map(|v| v.to_string()),
+                        Part::Word(e) => value(e).map(|v| match texts.get(&v) {
+                            Some(text) => text.clone(),
+                            None => format!("<text {v}>"),
+                        }),
+                        Part::Bool(e) => value(e).map(|v| (v != 0).to_string()),
+                    })
+                    .collect();
+                return text.map_or(Next::Fail, Next::Print);
+            }
+            Op::Stop(target) => return Next::Stop(*target),
+            Op::Await => return Next::Await(Wait::Nothing),
+            Op::Done(target) => return Next::Await(Wait::Done(*target)),
+            Op::Drain => return Next::Await(Wait::Drain),
+            Op::End => return Next::Done,
             Op::Fail => return Next::Fail,
             Op::MayFail => return Next::MayFail,
         }
@@ -521,7 +755,8 @@ fn advance(code: &[Op], frame: &mut Frame, live: &[i64]) -> Next {
 
 impl Model {
     fn initial(&self) -> State {
-        self.actors
+        let actors = self
+            .actors
             .iter()
             .enumerate()
             .map(|(id, def)| {
@@ -532,34 +767,66 @@ impl Model {
                     running: None,
                     parked: vec![],
                     next_ticket: 0,
+                    life: Life::Open,
+                    failures: 0,
                     inbox: self
                         .mail
                         .iter()
                         .filter(|(t, _)| *t == id)
-                        .map(|m| m.1)
+                        .map(|m| m.1.clone())
                         .collect(),
                     staged: vec![],
                 }
             })
-            .collect()
+            .collect();
+        State {
+            actors,
+            printed: String::new(),
+        }
+    }
+
+    fn admits(&self, state: &State, target: usize) -> bool {
+        state.actors[target].life == Life::Open
+            && self.occupied(state, target) < self.actors[target].mailbox
     }
 
     /// Queued mail plus room promised to turns that have not committed.
     fn occupied(&self, state: &State, target: usize) -> usize {
-        state[target].inbox.len()
+        state.actors[target].inbox.len()
             + state
+                .actors
                 .iter()
                 .flat_map(|a| &a.staged)
                 .filter(|(t, _)| *t == target)
                 .count()
     }
 
+    fn idle(&self, state: &State, id: usize) -> bool {
+        let actor = &state.actors[id];
+        actor.running.is_none() && actor.parked.is_empty() && self.occupied(state, id) == 0
+    }
+
+    fn over(&self, state: &State, id: usize, wait: Wait) -> bool {
+        match wait {
+            Wait::Nothing => true,
+            Wait::Done(target) => state.actors[target].life == Life::Ended,
+            Wait::Drain => {
+                (0..self.actors.len()).all(|other| other == id || self.idle(state, other))
+            }
+        }
+    }
+
     fn labels(&self, state: &State) -> Vec<Label> {
         let mut out = Vec::new();
-        for (id, actor) in state.iter().enumerate() {
+        for (id, actor) in state.actors.iter().enumerate() {
             if let Some(frame) = &actor.running {
                 out.push(Label::Run(id, false));
-                let next = advance(&self.actors[id].code, &mut frame.clone(), &actor.live);
+                let next = advance(
+                    &self.actors[id].code,
+                    &self.texts,
+                    &mut frame.clone(),
+                    &actor.live,
+                );
                 if matches!(next, Next::MayFail) {
                     out.push(Label::Run(id, true));
                 }
@@ -567,7 +834,12 @@ impl Model {
                 if !actor.inbox.is_empty() && actor.parked.len() < self.actors[id].limit {
                     out.push(Label::Start(id));
                 }
-                out.extend(actor.parked.iter().map(|p| Label::Resume(id, p.0)));
+                let ready = actor.parked.iter();
+                let ready = ready.filter(|p| self.over(state, id, p.1.wait));
+                out.extend(ready.map(|p| Label::Resume(id, p.0)));
+                if actor.life == Life::Closed && self.idle(state, id) {
+                    out.push(Label::Finish(id));
+                }
             }
             if self.cancel {
                 out.extend(actor.parked.iter().map(|p| Label::Cancel(id, p.0)));
@@ -581,7 +853,7 @@ impl Model {
         let id = label.actor();
         let mut next = state.clone();
         let mut touched = vec![id];
-        let actor = &mut next[id];
+        let actor = &mut next.actors[id];
         match label {
             Label::Start(_) => {
                 if actor.running.is_some()
@@ -591,15 +863,38 @@ impl Model {
                     return None;
                 }
                 let mut locals = vec![0; self.actors[id].locals.len()];
-                locals[0] = actor.inbox.remove(0);
-                actor.running = Some(Frame { pc: 0, locals });
+                let mail = actor.inbox.remove(0);
+                locals[..mail.len()].copy_from_slice(&mail);
+                let wait = Wait::Nothing;
+                actor.running = Some(Frame {
+                    pc: 0,
+                    wait,
+                    locals,
+                });
             }
+            Label::Finish(_) => match self.actors[id].stopping {
+                Some(pc) => {
+                    actor.life = Life::Stopping;
+                    actor.running = Some(Frame {
+                        pc,
+                        wait: Wait::Nothing,
+                        locals: vec![0; self.actors[id].locals.len()],
+                    });
+                }
+                None => actor.life = Life::Ended,
+            },
             Label::Resume(_, ticket) => {
                 let at = actor.parked.iter().position(|p| p.0 == ticket)?;
                 if actor.running.is_some() {
                     return None;
                 }
-                actor.running = Some(actor.parked.remove(at).1);
+                let mut frame = actor.parked.remove(at).1;
+                match std::mem::replace(&mut frame.wait, Wait::Nothing) {
+                    Wait::Nothing => {}
+                    Wait::Done(target) => touched.push(target),
+                    Wait::Drain => touched.extend(0..self.actors.len()),
+                }
+                actor.running = Some(frame);
             }
             Label::Cancel(_, ticket) => {
                 let at = actor.parked.iter().position(|p| p.0 == ticket)?;
@@ -612,7 +907,7 @@ impl Model {
             }
             Label::Run(_, fails) => {
                 let mut frame = actor.running.take()?;
-                let effect = advance(&self.actors[id].code, &mut frame, &actor.live);
+                let effect = advance(&self.actors[id].code, &self.texts, &mut frame, &actor.live);
                 let mut commit = false;
                 match effect {
                     Next::Write(var, value) => {
@@ -623,34 +918,60 @@ impl Model {
                     Next::Send(target, value) => {
                         actor.running = Some(frame);
                         touched.push(target);
-                        if self.occupied(&next, target) < self.actors[target].mailbox {
+                        if self.admits(&next, target) {
                             if self.at_commit {
-                                next[id].staged.push((target, value));
+                                next.actors[id].staged.push((target, value));
                             } else {
-                                next[target].inbox.push(value);
+                                next.actors[target].inbox.push(value);
                             }
                         }
                     }
-                    Next::Await => {
+                    Next::Print(text) => {
+                        actor.running = Some(frame);
+                        touched.push(PRINTED);
+                        next.printed += &text;
+                    }
+                    Next::Endless => return None,
+                    Next::Stop(target) => {
+                        actor.running = Some(frame);
+                        touched.push(target);
+                        let target = &mut next.actors[target];
+                        if target.life == Life::Open {
+                            target.life = Life::Closed;
+                        }
+                    }
+                    Next::Await(wait) => {
+                        frame.wait = wait;
                         actor.parked.push((actor.next_ticket, frame));
                         actor.next_ticket += 1;
                         commit = self.commit_at_await;
                     }
-                    Next::Done => commit = true,
+                    Next::Done => {
+                        commit = true;
+                        if actor.life == Life::Stopping {
+                            actor.life = Life::Ended;
+                        }
+                    }
                     Next::Fail | Next::MayFail => {
                         // Giving reserved room back affects those targets too.
                         touched.extend(actor.staged.iter().map(|s| s.0));
+                        if let Some(most) = self.restarts {
+                            actor.failures += 1;
+                            if actor.failures > most || actor.life == Life::Stopping {
+                                return None;
+                            }
+                        }
                         actor.live = actor.committed.clone();
                         actor.parked.clear();
                         actor.staged.clear();
                     }
                 }
                 if commit {
-                    let actor = &mut next[id];
+                    let actor = &mut next.actors[id];
                     actor.committed = actor.live.clone();
                     for (target, value) in std::mem::take(&mut actor.staged) {
                         touched.push(target);
-                        next[target].inbox.push(value);
+                        next.actors[target].inbox.push(value);
                     }
                 }
             }
@@ -660,7 +981,7 @@ impl Model {
 
     fn broken(&self, state: &State) -> Result<Option<String>, String> {
         for (text, expr) in &self.invariants {
-            match eval(expr, &|a, v| state[a].committed[v], &[]) {
+            match eval(expr, &|a, v| state.actors[a].committed[v], &[]) {
                 Some(0) => return Ok(Some(text.clone())),
                 Some(_) => {}
                 None => return Err(format!("invariant {text}: arithmetic failure")),
@@ -679,26 +1000,35 @@ impl Model {
 
     fn describe(&self, state: &State, label: Label) -> String {
         let who = &self.actors[label.actor()].name;
-        let actor = &state[label.actor()];
+        let actor = &state.actors[label.actor()];
         match label {
-            Label::Start(_) => format!("{who} starts message {}", actor.inbox[0]),
+            Label::Start(_) => format!("{who} starts message {}", shown(&actor.inbox[0])),
+            Label::Finish(_) => format!("{who} has no mail left and ends"),
             Label::Resume(_, t) => format!("{who} resumes receive #{t}"),
             Label::Cancel(_, t) => format!("{who} loses receive #{t} to cancellation"),
             Label::Run(id, fails) => {
                 let mut frame = actor.running.clone().expect("a run label has a frame");
-                match advance(&self.actors[id].code, &mut frame, &actor.live) {
+                match advance(&self.actors[id].code, &self.texts, &mut frame, &actor.live) {
                     Next::Write(var, v) => {
                         format!("{who} sets {} = {v}", self.actors[id].vars[var].0)
                     }
                     Next::Send(t, v) => {
-                        let refused = self.occupied(state, t) >= self.actors[t].mailbox;
+                        let refused = !self.admits(state, t);
                         format!(
-                            "{who} sends {v} to {}{}",
+                            "{who} sends {} to {}{}",
+                            shown(&v),
                             self.actors[t].name,
-                            if refused { " (refused: full)" } else { "" }
+                            match refused {
+                                false => "",
+                                true if state.actors[t].life == Life::Open => " (refused: full)",
+                                true => " (refused: stopped)",
+                            }
                         )
                     }
-                    Next::Await => {
+                    Next::Print(text) => format!("{who} prints {text:?}"),
+                    Next::Endless => format!("{who} loops without any effect"),
+                    Next::Stop(t) => format!("{who} stops {}", self.actors[t].name),
+                    Next::Await(_) => {
                         let commits = if self.commit_at_await {
                             " (state and mail commit)"
                         } else {
@@ -715,6 +1045,11 @@ impl Model {
     }
 }
 
+fn shown(mail: &[i64]) -> String {
+    let values: Vec<String> = mail.iter().map(i64::to_string).collect();
+    values.join(", ")
+}
+
 /// A state, and the state and step that first led to it.
 type Visited = (Rc<State>, Option<(usize, Label)>);
 
@@ -723,11 +1058,24 @@ type Visited = (Rc<State>, Option<(usize, Label)>);
 /// With `check_swaps`, every pair of steps the independence rule calls
 /// swappable is run in both orders and must meet in the same state.
 pub fn check(input: &str, check_swaps: bool) -> Result<(String, bool), String> {
-    let model = parse(input)?;
+    explore(&parse(input)?, check_swaps, None)
+}
+
+/// Whether a finished run of the model can print exactly this.
+pub fn check_printed(input: &str, printed: &str) -> Result<(String, bool), String> {
+    explore(&parse(input)?, false, Some(printed))
+}
+
+fn explore(
+    model: &Model,
+    check_swaps: bool,
+    printed: Option<&str>,
+) -> Result<(String, bool), String> {
     let first = Rc::new(model.initial());
     let mut seen: HashMap<Rc<State>, usize> = HashMap::from([(first.clone(), 0)]);
     let mut order: Vec<Visited> = vec![(first, None)];
     let (mut at, mut swaps, mut dependent) = (0, 0u64, 0u64);
+    let mut outputs = BTreeSet::new();
     while at < order.len() {
         let state = order[at].0.clone();
         if let Some(broken) = model.broken(&state)? {
@@ -748,11 +1096,16 @@ pub fn check(input: &str, check_swaps: bool) -> Result<(String, bool), String> {
             return Ok((text, true));
         }
         let labels = model.labels(&state);
+        if labels.is_empty() {
+            let stuck = state.actors.iter().any(|a| !a.parked.is_empty());
+            outputs.insert((state.printed.clone(), stuck));
+        }
         let mut results = Vec::with_capacity(labels.len());
         for &label in &labels {
-            let (next, touched) = model
-                .step(&state, label)
-                .ok_or("internal error: an offered step was refused")?;
+            let (next, touched) = model.step(&state, label).ok_or_else(|| {
+                let step = model.describe(&state, label);
+                format!("inconclusive: {step}. What follows is not modelled")
+            })?;
             if !seen.contains_key(&next) {
                 if order.len() >= model.states {
                     return Err(format!(
@@ -785,10 +1138,29 @@ pub fn check(input: &str, check_swaps: bool) -> Result<(String, bool), String> {
         }
         at += 1;
     }
+    if let Some(printed) = printed {
+        let possible = outputs.contains(&(printed.to_string(), false));
+        let text = match possible {
+            true => format!("POSSIBLE: one of {} outputs\n", outputs.len()),
+            false => format!("NOT POSSIBLE: no schedule of this model prints {printed:?}\n"),
+        };
+        return Ok((text, !possible));
+    }
     let mut text = format!(
         "HOLDS in every schedule of this model: {} states\n",
         order.len()
     );
+    if model.outputs {
+        text += &format!("{} different outputs:\n", outputs.len());
+        for (output, stuck) in &outputs {
+            let stuck = if *stuck {
+                " and then waits forever"
+            } else {
+                ""
+            };
+            text += &format!("  {output:?}{stuck}\n");
+        }
+    }
     if check_swaps {
         text += &format!("{swaps} independent pairs swapped with the same result, {dependent} pairs left ordered\n");
     }
@@ -919,6 +1291,162 @@ mod tests {
     fn arithmetic_failure_fails_the_turn() {
         let input = "actors 1\nactor A serial\nvar x 1\nreceive m\nset x 5\nset x 9223372036854775807 + m\nend\nmail A 1\ninvariant A.x == 1";
         assert!(!verdict(input).0);
+    }
+
+    const COUNTER: &str = "actors 1
+outputs
+actor Main serial
+receive start
+let i 0
+label again
+if i < 2
+send Counter i, 10
+await
+let i i + 1
+goto again
+end
+end
+actor Counter concurrent
+var sum 0
+receive n by
+let seen sum
+if n == 0
+await
+end
+set sum seen + n + by
+print text n - n + 7, sum, \" \", bool sum > 15, \"\\n\"
+end
+mail Main 0
+text 7 \"sum \\h\"
+";
+
+    #[test]
+    fn lists_every_output() {
+        let (broken, text) = verdict(COUNTER);
+        assert!(!broken);
+        let outputs: Vec<&str> = text.lines().filter(|l| l.starts_with("  ")).collect();
+        assert_eq!(
+            outputs,
+            // Message 0 reads the sum before it waits, so it always writes 10.
+            [
+                r#"  "sum #10 false\nsum #21 true\n""#,
+                r#"  "sum #11 false\nsum #10 false\n""#,
+            ]
+        );
+        assert!(text.contains("2 different outputs"), "{text}");
+    }
+
+    const STOPPING: &str = "actors 1
+outputs
+restarts 3
+actor Main serial
+receive start
+send Worker 1
+await
+send Worker 2
+await
+stop Worker
+send Worker 3
+await
+done Worker
+print \"done\\n\"
+end
+actor Worker serial
+receive n
+print n, \" \"
+await
+end
+stopping
+await
+print \"bye \"
+end
+mail Main 0
+";
+
+    #[test]
+    fn knows_what_a_program_can_have_printed() {
+        for (printed, possible) in [
+            ("sum #11 false\nsum #10 false\n", true),
+            ("sum #11 false\nsum #21 true\n", false),
+            ("sum #11 false\n", false),
+        ] {
+            assert_eq!(!check_printed(COUNTER, printed).unwrap().1, possible);
+        }
+        // A run that never ends has not printed its output yet.
+        let endless = STOPPING.replace("stop Worker\n", "");
+        assert!(check_printed(&endless, "1 2 3 ").unwrap().1);
+    }
+
+    #[test]
+    fn a_stopped_actor_handles_what_it_accepted() {
+        let (_, text) = verdict(STOPPING);
+        assert!(
+            text.contains("1 different outputs:\n  \"1 2 bye done\\n\"\n"),
+            "{text}"
+        );
+        // Without `stop`, `done` waits for something that never happens.
+        let (_, text) = verdict(&STOPPING.replace("stop Worker\n", ""));
+        assert!(
+            text.contains("  \"1 2 3 \" and then waits forever\n"),
+            "{text}"
+        );
+        // `drain` needs no `stop`.
+        let (_, text) = verdict(
+            &STOPPING
+                .replace("stop Worker\n", "")
+                .replace("done Worker", "drain"),
+        );
+        assert!(
+            text.contains("1 different outputs:\n  \"1 2 3 done\\n\"\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn too_many_failures_are_not_a_pass() {
+        let failing = STOPPING.replace("print n, \" \"", "fail");
+        verdict(&failing);
+        for (input, step) in [
+            (failing.replace("restarts 3", "restarts 1"), "Worker fails"),
+            (STOPPING.replace("print \"bye \"", "fail"), "Worker fails"),
+        ] {
+            let error = check(&input, false).unwrap_err();
+            assert!(
+                error.starts_with(&format!("inconclusive: {step}")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_loop_without_effect_is_not_a_pass() {
+        let input = COUNTER
+            .replace("let i i + 1\n", "")
+            .replace("send Counter i, 10\nawait\n", "");
+        let error = check(&input, false).unwrap_err();
+        assert_eq!(
+            error,
+            "inconclusive: Main loops without any effect. What follows is not modelled"
+        );
+    }
+
+    #[test]
+    fn rejects_bad_jumps_and_messages() {
+        for (from, to, message) in [
+            ("goto again", "goto nowhere", "unknown label nowhere"),
+            ("let i 0", "label again", "declared twice"),
+            (
+                "send Counter i, 10",
+                "send Counter i",
+                "Counter has 2 values",
+            ),
+            ("mail Main 0", "mail Main 0, 1", "Main has 1 values"),
+            ("receive n by", "receive n n", "declared twice"),
+            ("\\h", "\\q", "unknown escape"),
+        ] {
+            let error = check(&COUNTER.replace(from, to), false).unwrap_err();
+            assert!(error.contains(message), "{to}: {error}");
+        }
     }
 
     #[test]
