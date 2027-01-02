@@ -121,6 +121,7 @@ A message of several values is `receive a b`. `starting again a b` ... `end` bef
 | `print "text", VALUE, bool VALUE, text VALUE` | |
 | `join X "text", VALUE` | The number of the text put together, for `text X` |
 | `stop A`, `done A`, `drain` | End an actor, and short forms of two waits |
+| `stop-newest X` | Stop the newest actor that has not ended. X is its number, or -1 if there is none |
 
 **Lists.** `list N` is state, `new L VALUE, VALUE` a local one. `push L VALUE`,
 `put L POSITION, VALUE`, `pop L X`, `copy L FROM`, `L[POSITION]` and `L.size` work on both.
@@ -129,11 +130,13 @@ A message of several values is `receive a b`. `starting again a b` ... `end` bef
 all locals. `give VALUES` or `throw VALUES` ends it. `take X a b else L c d` gets the result
 after `await task X`, or the error; for a cancelled task `c` is 2. `cancel X` and
 `cancel-tasks SCOPE` cancel, and `hear SCOPE else L c d` gets an error that nobody took.
+`hand X SCOPE` moves a task to another scope.
 
 **Actors that are started.** With `actor NAME serial started` there is none at first.
 `spawn X NAME VALUE, VALUE` starts one and X is its number. `NAME@X` is that actor, for
 example in `send NAME@X 1`. `actor NAME serial program` is the code of `main`: it
-sends at once, and its failure ends the search as unfinished.
+sends at once, and its failure ends the search as unfinished. When an actor ends, also
+after a failure, the actors it started are told to stop. A restart keeps them.
 
 | Setting | Meaning |
 |---|---|

@@ -57,7 +57,6 @@ enum Wait {
     Ready(usize),
     Done(usize),
     Drain,
-    Shutdown,
     Join(u32),
     /// Until the tasks of this scope of the frame have ended.
     Tasks(u32),
@@ -106,6 +105,8 @@ pub(super) struct Actor {
     /// Its start hook has succeeded once.
     pub ready: bool,
     args: Mail,
+    /// The actor that started it, until that one has ended. `main` is none.
+    parent: Option<usize>,
     live: Values,
     pub committed: Values,
     running: Option<Frame>,
@@ -414,6 +415,17 @@ impl Model {
                 }
                 return Ok(None);
             }
+            Op::Hand(task, scope) => {
+                let id = locals[*task];
+                let mut frames = actor.frames.iter_mut();
+                let mut settled = actor.settled.iter_mut();
+                if let Some(task) = frames.find(|f| i64::from(f.id) == id) {
+                    task.scope = *scope;
+                } else if let Some(task) = settled.find(|t| i64::from(t.id) == id) {
+                    task.scope = *scope;
+                }
+                return Ok(None);
+            }
             Op::Set(var, e) => Next::Write(*var, value(e)?),
             Op::Send(to, values, answer) => {
                 let to = target(to)?;
@@ -433,7 +445,7 @@ impl Model {
             }
             Op::Fork(slot, pc, scope) => Next::Fork(*slot, *pc, *scope),
             Op::Stop(t) => Next::Stop(target(t)?),
-            Op::SealNewest(again) => Next::SealNewest(*again),
+            Op::SealNewest(slot) => Next::SealNewest(*slot),
             Op::CancelTasks(scope) => Next::CancelTasks(*scope),
             Op::CancelTask(slot) => {
                 Next::CancelTask(u32::try_from(locals[*slot]).map_err(|_| Fault::Panic)?)
@@ -444,7 +456,6 @@ impl Model {
                     Waits::Ready(t) => Wait::Ready(target(t)?),
                     Waits::Done(t) => Wait::Done(target(t)?),
                     Waits::Drain => Wait::Drain,
-                    Waits::Shutdown => Wait::Shutdown,
                     Waits::Tasks(scope) => Wait::Tasks(*scope),
                     Waits::Join(slot) => {
                         Wait::Join(u32::try_from(locals[*slot]).map_err(|_| Fault::Panic)?)
@@ -474,6 +485,7 @@ impl Model {
             sealed: false,
             ready: false,
             args,
+            parent: None,
             live: values.clone(),
             committed: values,
             running: None,
@@ -573,10 +585,6 @@ impl Model {
             }
             Wait::Done(target) => state.actors[target].phase == Phase::Ended,
             Wait::Drain => others.all(|other| self.idle(state, other)),
-            Wait::Shutdown => others.all(|other| {
-                let actor = &state.actors[other];
-                self.idle(state, other) && (actor.phase == Phase::Ended || !actor.sealed)
-            }),
             Wait::Join(task) => actor.settled.iter().any(|t| t.id == task),
             Wait::Tasks(scope) => {
                 let of = |f: &Frame| f.parent == Some(frame.id) && f.scope == scope;
@@ -822,7 +830,7 @@ impl Turn<'_> {
                     actor.phase = Phase::Stopping;
                     actor.running = Some(model.frame(actor, Role::Stop, pc));
                 }
-                None => self.actor().phase = Phase::Ended,
+                None => self.ended(),
             },
             Label::Restart(_) => {
                 let actor = self.actor();
@@ -848,7 +856,7 @@ impl Turn<'_> {
                 match wait {
                     Wait::Nothing | Wait::Join(_) | Wait::Tasks(_) => {}
                     Wait::Ready(target) | Wait::Done(target) => self.touched.push(target),
-                    Wait::Drain | Wait::Shutdown => {
+                    Wait::Drain => {
                         self.touched.extend((0..others).chain([SPAWNED]));
                     }
                 }
@@ -903,21 +911,24 @@ impl Turn<'_> {
                 self.touched.push(target);
                 self.next.actors[target].sealed = true;
             }
-            Next::SealNewest(again) => {
+            Next::SealNewest(slot) => {
                 let id = self.id;
                 self.touched
                     .extend((0..self.next.actors.len()).chain([SPAWNED]));
                 let actors = self.next.actors.iter_mut().enumerate().rev();
                 let mut left = actors.filter(|(at, a)| *at != id && a.phase != Phase::Ended);
-                if let Some((_, newest)) = left.next() {
+                frame.locals[slot] = -1;
+                if let Some((at, newest)) = left.next() {
                     newest.sealed = true;
-                    frame.pc = again;
+                    frame.locals[slot] = at as i64;
                 }
             }
             Next::Spawn(slot, def, args) => {
                 self.touched.extend([SPAWNED, self.next.actors.len()]);
                 frame.locals[slot] = self.next.actors.len() as i64;
-                self.next.actors.push(model.actor(def, args, vec![]));
+                let mut started = model.actor(def, args, vec![]);
+                started.parent = (!self.of().at_once).then_some(self.id);
+                self.next.actors.push(started);
             }
             Next::Fork(slot, pc, scope) => {
                 let parent = frame.id;
@@ -1075,7 +1086,7 @@ impl Turn<'_> {
                         actor.phase = Phase::Open;
                         actor.ready = true;
                     }
-                    Role::Stop => actor.phase = Phase::Ended,
+                    Role::Stop => self.ended(),
                     _ => {}
                 }
             }
@@ -1210,9 +1221,21 @@ impl Turn<'_> {
     /// The mail that is left is lost.
     fn end_failed(&mut self) {
         let actor = self.actor();
-        actor.phase = Phase::Ended;
         actor.sealed = true;
         actor.inbox.clear();
         actor.settled.clear();
+        self.ended();
+    }
+    /// The actors that it started are told to stop. A restart is no end.
+    fn ended(&mut self) {
+        self.actor().phase = Phase::Ended;
+        self.actor().parent = None;
+        for (at, actor) in self.next.actors.iter_mut().enumerate() {
+            if actor.parent == Some(self.id) {
+                actor.parent = None;
+                actor.sealed = true;
+                self.touched.push(at);
+            }
+        }
     }
 }

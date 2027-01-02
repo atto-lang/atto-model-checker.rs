@@ -70,7 +70,6 @@ enum Waits {
     /// Until no other actor has anything left to do.
     Drain,
     /// The same, and every actor that was stopped has ended.
-    Shutdown,
     /// Until the task in this local has ended.
     Join(usize),
     /// Until the tasks of this scope have ended.
@@ -112,13 +111,15 @@ enum Op {
     Fork(usize, usize, u32),
     /// Takes no more mail. What was accepted is still handled.
     Stop(Target),
-    /// Stops the newest actor that has not ended, and jumps if there was one.
+    /// Stops the newest actor that has not ended. The local gets its number, or -1.
     SealNewest(usize),
     Await(Await),
     /// The result of a task that has ended.
     Take(usize, Vec<usize>, Other),
     CancelTasks(u32),
     CancelTask(usize),
+    /// The task goes to another scope of its receive.
+    Hand(usize, u32),
     /// A failure in this scope that nobody has taken.
     Hear(u32, Other),
     Handler(Option<(usize, usize)>),
@@ -683,10 +684,13 @@ end
 send Worker@all[1] 1
 send Worker@all[0] 2
 send Worker@all[1] 3
-await drain
 label left
-await rest
-stop-newest left
+await drain
+stop-newest last
+if last >= 0
+await done @last
+goto left
+end
 end
 actor Worker serial started
 var base 0
@@ -905,6 +909,73 @@ print \"b\"";
             "actors 1\noutputs\ncleanup limit\nactor A concurrent\nreceive m\n{code}\nend\nmail A 1\nmail A 2"
         );
         assert_eq!(outputs(&input), [r#""""#, r#""a""#, r#""ab""#]);
+    }
+
+    #[test]
+    fn an_actor_that_ends_stops_what_it_started() {
+        let input = "actors 1
+outputs
+restarts 0
+actor Main serial program
+receive start
+spawn a Parent
+send Parent@a 1
+send Parent@a 2
+await done @a
+await drain
+print \"over\"
+end
+actor Parent serial started
+var child -1
+starting again
+if again == 0
+spawn c Child
+set child c
+end
+end
+receive m
+if m == 2
+fail
+end
+send Child@child m
+end
+actor Child serial started
+receive m
+print \"got \", m, \" \"
+end
+stopping
+print \"child ends \"
+end
+mail Main 0";
+        // It fails once: it ends, or goes on with its child. Then nobody ends it.
+        assert_eq!(
+            outputs(input),
+            [
+                r#""got 1 " and then waits forever"#,
+                r#""got 1 child ends over""#,
+                r#""got 1 overchild ends ""#
+            ]
+        );
+        // The actors that `main` started do not depend on each other.
+        let apart = input.replace("spawn a Parent", "spawn a Parent\nspawn b Child");
+        let apart = apart.replace("await drain", "await drain\nsend Child@b 7\nawait drain");
+        assert!(outputs(&apart).contains(&r#""got 1 child ends got 7 over""#.to_string()));
+    }
+
+    #[test]
+    fn a_task_can_go_to_another_scope() {
+        let code = "task a 1
+await
+print \"a \"
+give m
+end
+hand a 2
+cancel-tasks 1
+await tasks 1
+await task a
+take a y
+print y, \" \"";
+        assert_eq!(alone("serial", code), [r#""a 1 a 2 ""#]);
     }
 
     #[test]

@@ -96,7 +96,7 @@ fn actor_models() {
         &["--actors"],
         compiled,
         0,
-        r#"HOLDS in every schedule of this model: 488 states
+        r#"HOLDS in every schedule of this model: 476 states
 6 different outputs:
   "cake: 6\nclosing: 6\nlast: closing\nclosed\n"
   "cake: 6\ntea #1: 7\nclosing: 7\nlast: closing\nclosed\n"

@@ -420,7 +420,8 @@ impl Reader {
                 Op::Jump(HERE)
             }
             "stop" => Op::Stop(self.target(actor, rest)?),
-            "stop-newest" => Op::SealNewest(self.goto(actor, rest)?),
+            "stop-newest" => Op::SealNewest(actor.slot(rest)?),
+            "hand" => Op::Hand(actor.slot(first)?, scope(more)?),
             "cancel" => Op::CancelTask(actor.slot(rest)?),
             "cancel-tasks" => Op::CancelTasks(scope(rest)?),
             "done" => wait(Waits::Done(self.target(actor, rest)?)),
@@ -436,7 +437,6 @@ impl Reader {
                     "ready" => Waits::Ready(self.target(actor, of)?),
                     "done" => Waits::Done(self.target(actor, of)?),
                     "drain" if of.is_empty() => Waits::Drain,
-                    "rest" if of.is_empty() => Waits::Shutdown,
                     "task" => Waits::Join(actor.slot(of)?),
                     "tasks" => Waits::Tasks(scope(of)?),
                     _ => return Err(format!("await takes no {waits}")),
@@ -502,7 +502,7 @@ impl Reader {
 /// Completes the jump of an instruction.
 fn patch(op: &mut Op, here: usize) {
     match op {
-        Op::UnlessJump(_, to) | Op::Jump(to) | Op::SealNewest(to) => *to = here,
+        Op::UnlessJump(_, to) | Op::Jump(to) => *to = here,
         Op::Handler(Some((to, _))) => *to = here,
         Op::Take(_, _, Some((to, _))) | Op::Hear(_, Some((to, _))) => *to = here,
         Op::Await(Await {
