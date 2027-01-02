@@ -150,6 +150,42 @@ bounded search, not a proof, and it does not check any compiler or runtime. Task
 
 Exit codes: 0 holds, 1 broken, 2 bad arguments or unfinished.
 
+## Supervision model: restarts, escalation and shutdown
+
+`cargo run --locked --release -- --supervision` tries every order of failures, cleanups,
+notices, restarts, window expiries and one shutdown, for six small supervision trees: each
+strategy alone, and each as the outer or inner level of a nested pair. It reads no input. The
+rules are in atto-spec, chapters 13 and 18.
+
+It checks that:
+
+- a child never starts before its old incarnation is cleaned up, or under a supervisor that is
+  ending;
+- no supervisor ends before its children;
+- siblings stop in reverse order and start in order, and no child outside the span is stopped;
+- one failure is charged at most once, and no window holds more restarts than the budget;
+- a `#temporary` child never restarts, and a `#transient` one not after a normal end;
+- when nothing is left to do, every child runs or is done for good;
+- recovery always finishes if nothing else fails and every cleanup ends.
+
+Add the name of a rule to break it and see the fewest steps that go wrong, for example
+`--supervision unread-exit-restarts`. Any unknown name lists them all. A test requires all 17
+to be noticed.
+
+`--supervision crash-loops` prints how fast an actor must fail before nested supervisors stop
+restarting it. With the default numbers, five nested supervisors never do. atto-spec proves the
+formula in `formal/verification/lean/actors/AttoActors/Supervision.lean`.
+
+Each tree has at most five nodes, budgets of 1 and two clock steps per window. This is a bounded
+search, not a proof, and it does not check any compiler or runtime. Backoff (except in
+`crash-loops`), cleanup deadlines, memory limits, lost notices and upgrades are not modelled.
+
+Two choices are not settled in atto-spec. Here, a child that has ended for good stays ended when
+its siblings restart, and a child that fails while a group is starting is charged like any other
+failure.
+
+Exit codes: 0 holds, 1 broken, 2 bad arguments or unfinished.
+
 <!-- atto-cli-bootstrap:begin -->
 
 ## AttoLang CLI component

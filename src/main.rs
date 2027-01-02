@@ -1,6 +1,7 @@
 mod actors;
 mod input;
 mod mail_queues;
+mod supervision;
 mod wait_dependencies;
 use std::io;
 use std::process::ExitCode;
@@ -163,8 +164,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if args.first().is_some_and(|arg| arg == "--mail-queues") {
-        return match mail_queues::report(&args[1..]) {
+    let model = match args.first().map(String::as_str) {
+        Some("--mail-queues") => Some(mail_queues::report(&args[1..])),
+        Some("--supervision") => Some(supervision::report(&args[1..])),
+        _ => None,
+    };
+    if let Some(result) = model {
+        return match result {
             Ok((output, finding)) => {
                 print!("{output}");
                 ExitCode::from(finding as u8)

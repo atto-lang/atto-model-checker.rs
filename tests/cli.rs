@@ -106,3 +106,32 @@ fn mail_queues() {
     check(&["--mail-queues", "no-such-rule"], "", 2, "unknown rule to break");
     check(&["--mail-queues", "shared-room", "x"], "", 2, "at most one rule");
 }
+
+#[test]
+fn supervision() {
+    check(
+        &["--supervision", "stop-leaves-children"],
+        "",
+        1,
+        "broken: nested, one_for_all over one_for_one: root ended and left c behind
+  root starts c
+  shutdown begins
+  root takes its next step, which breaks the rule
+",
+    );
+    check(
+        &["--supervision", "crash-loops"],
+        "",
+        0,
+        "crash loops with 3 restarts in 10000 ms, backoff from 10 ms:
+  1 nested: stopped only if the actor fails within 3309 ms
+  2 nested: stopped only if the actor fails within 809 ms
+  3 nested: stopped only if the actor fails within 184 ms
+  4 nested: stopped only if the actor fails within 28 ms
+  5 nested: never stopped, even if the actor fails at once
+  6 nested: never stopped, even if the actor fails at once
+",
+    );
+    check(&["--supervision", "no-such-rule"], "", 2, "unknown rule to break");
+    check(&["--supervision", "stop-forwards", "x"], "", 2, "at most one rule");
+}
