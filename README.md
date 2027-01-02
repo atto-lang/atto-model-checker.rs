@@ -173,8 +173,8 @@ Add the name of a rule to break it and see the fewest steps that go wrong, for e
 to be noticed.
 
 `--supervision crash-loops` prints how fast an actor must fail before nested supervisors stop
-restarting it. With the default numbers, five nested supervisors never do. atto-spec proves the
-formula in `formal/verification/lean/actors/AttoActors/Supervision.lean`.
+restarting it, with the windows that chapter 18 gives nested supervisors and, for comparison,
+with the same window at every level, where five of them never stop. atto-spec proves both in `formal/verification/lean/actors/AttoActors/Supervision.lean`.
 
 Each tree has at most five nodes, budgets of 1 and two clock steps per window. This is a bounded
 search, not a proof, and it does not check any compiler or runtime. Backoff (except in

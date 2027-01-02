@@ -1033,6 +1033,8 @@ pub struct Limits {
     pub budget: u64,
     pub window: u64,
     pub backoff: u64,
+    /// Each supervisor's window is this many times as long as the one below.
+    pub growth: u64,
 }
 
 /// The starting numbers of chapter 18.
@@ -1040,6 +1042,7 @@ pub const DEFAULT: Limits = Limits {
     budget: 3,
     window: 10_000,
     backoff: 10,
+    growth: 4,
 };
 
 /// How long an actor that always fails after `run` ms takes to bring down `levels`
@@ -1050,15 +1053,16 @@ pub const DEFAULT: Limits = Limits {
 pub fn crash_loop(limits: &Limits, levels: u32, run: u64) -> Result<u64, u32> {
     let mut child = run;
     for level in 1..=levels {
+        let window = limits.window * limits.growth.pow(level - 1);
         let (mut now, mut backoff) = (child, limits.backoff);
         let mut charges: Vec<u64> = vec![];
         loop {
-            charges.retain(|t| now - t < limits.window);
+            charges.retain(|t| now - t < window);
             if charges.len() as u64 >= limits.budget {
                 break;
             }
             // The backoff only grows, so from here on the charges expire in time.
-            if backoff >= limits.window {
+            if backoff >= window {
                 return Err(level);
             }
             charges.push(now);
@@ -1072,8 +1076,14 @@ pub fn crash_loop(limits: &Limits, levels: u32, run: u64) -> Result<u64, u32> {
 
 fn crash_loops(limits: &Limits) -> String {
     let mut out = format!(
-        "crash loops with {} restarts in {} ms, backoff from {} ms:\n",
-        limits.budget, limits.window, limits.backoff
+        "{} restarts in {} ms, backoff from {} ms, {}:\n",
+        limits.budget,
+        limits.window,
+        limits.backoff,
+        match limits.growth {
+            1 => "the same window at every level".into(),
+            n => format!("each window {n} times the one below"),
+        }
     );
     for levels in 1..=6 {
         let ends = |run| crash_loop(limits, levels, run).is_ok();
@@ -1107,7 +1117,13 @@ fn crash_loops(limits: &Limits) -> String {
 pub fn report(args: &[String]) -> Result<(String, bool), String> {
     let chosen: Vec<(&Setting, Option<Broken>)> = match args {
         [] => settings().map(|set| (set, None)).collect(),
-        [name] if name == "crash-loops" => return Ok((crash_loops(&DEFAULT), false)),
+        [name] if name == "crash-loops" => {
+            let same = Limits {
+                growth: 1,
+                ..DEFAULT
+            };
+            return Ok((crash_loops(&DEFAULT) + &crash_loops(&same), false));
+        }
         [name] => {
             let found = BROKEN.iter().find(|b| b.0 == name).ok_or_else(|| {
                 let names: Vec<&str> = BROKEN.iter().map(|b| b.0).collect();
@@ -1208,17 +1224,18 @@ mod tests {
     fn crash_loops_follow_the_formula() {
         for budget in 1..=4u64 {
             for window in [50, 1_000, 10_000] {
-                for backoff in [1, 10] {
+                for (backoff, growth) in [(1, 1), (10, 1), (1, budget + 1), (10, budget + 1)] {
                     let limits = Limits {
                         budget,
                         window,
                         backoff,
+                        growth,
                     };
                     let waits = backoff * ((1 << budget) - 1);
                     for levels in 1..=5u32 {
                         for run in [0, 1, 3, 10, 28, 29, 184, 185, 809, 810, 3_309, 3_310] {
-                            let fast =
-                                (budget + 1).pow(levels - 1) * (budget * run + waits) < window;
+                            let fast = (budget + 1).pow(levels - 1) * (budget * run + waits)
+                                < window * growth.pow(levels - 1);
                             assert_eq!(crash_loop(&limits, levels, run).is_ok(), fast);
                         }
                     }

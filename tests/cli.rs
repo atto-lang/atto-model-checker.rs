@@ -123,7 +123,14 @@ fn supervision() {
         &["--supervision", "crash-loops"],
         "",
         0,
-        "crash loops with 3 restarts in 10000 ms, backoff from 10 ms:
+        "3 restarts in 10000 ms, backoff from 10 ms, each window 4 times the one below:
+  1 nested: stopped only if the actor fails within 3309 ms
+  2 nested: stopped only if the actor fails within 3309 ms
+  3 nested: stopped only if the actor fails within 3309 ms
+  4 nested: stopped only if the actor fails within 3309 ms
+  5 nested: stopped only if the actor fails within 3309 ms
+  6 nested: stopped only if the actor fails within 3309 ms
+3 restarts in 10000 ms, backoff from 10 ms, the same window at every level:
   1 nested: stopped only if the actor fails within 3309 ms
   2 nested: stopped only if the actor fails within 809 ms
   3 nested: stopped only if the actor fails within 184 ms
