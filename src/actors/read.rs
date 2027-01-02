@@ -302,6 +302,19 @@ impl Reader {
         self.gotos.push((self.line, actor.code.len(), name(label)?));
         Ok(HERE)
     }
+    /// `DEPTH LABEL`, where a failed task of a block sends this code.
+    fn stops<'a>(
+        &mut self,
+        actor: &ActorDef,
+        text: &'a str,
+    ) -> Result<((u32, usize), &'a str), String> {
+        let (depth, more) = split(text);
+        let (label, more) = split(more);
+        let depth = depth.parse().map_err(|_| format!("bad depth {depth}"))?;
+        self.gotos
+            .push((self.line, actor.code.len(), format!("?{}", name(label)?)));
+        Ok(((depth, HERE), more))
+    }
     /// `else LABEL NAME...`, where a failure goes and what gets its values.
     fn other(
         &mut self,
@@ -322,7 +335,7 @@ impl Reader {
             Some((before, other)) => (before.trim(), Some(other)),
             None => (rest, None),
         };
-        let bare = ["drain", "fail", "may-fail", "else", "end", "quit"];
+        let bare = ["drain", "may-fail", "else", "end", "quit"];
         if bare.contains(&word) && !rest.is_empty() {
             return Err(format!("{word} takes nothing after it"));
         }
@@ -336,6 +349,8 @@ impl Reader {
             Op::Await(Await {
                 waits,
                 interrupt: Interrupt::Drop,
+                stops: None,
+                told: None,
             })
         };
         let op = match word {
@@ -415,13 +430,26 @@ impl Reader {
             "task" => {
                 let slot = actor.slot(first)?;
                 let at = actor.code.len();
-                actor.code.push(Op::Fork(slot, at + 2, scope(more)?));
+                let (scoped, stops) = split(more);
+                let stops = match split(stops) {
+                    ("", _) => None,
+                    ("stops", place) => Some(self.stops(actor, place)?.0),
+                    _ => return Err("expected: task X [SCOPE [stops DEPTH LABEL]]".into()),
+                };
+                (actor.code).push(Op::Fork(slot, at + 2, scope(scoped)?, stops));
                 self.open.push(Block::Task(at + 1));
                 Op::Jump(HERE)
             }
             "stop" => Op::Stop(self.target(actor, rest)?),
             "stop-newest" => Op::SealNewest(actor.slot(rest)?),
             "hand" => Op::Hand(actor.slot(first)?, scope(more)?),
+            "open" => Op::Open(scope(first)?, scope(more)?),
+            "close" => {
+                let (last, value) = split(more);
+                Op::Close(scope(first)?, actor.expr(value)?, scope(last)?)
+            }
+            "forget" => Op::Forget(scope(rest)?),
+            "keep" => Op::Keep(actor.slot(first)?, scope(more)?),
             "cancel" => Op::CancelTask(actor.slot(rest)?),
             "cancel-tasks" => Op::CancelTasks(scope(rest)?),
             "done" => wait(Waits::Done(self.target(actor, rest)?)),
@@ -431,7 +459,24 @@ impl Reader {
                     Some(waits) => (waits.trim(), true),
                     None => (before, false),
                 };
+                let (stops, waits) = match split(waits) {
+                    ("stops", place) => {
+                        let (stops, waits) = self.stops(actor, place)?;
+                        (Some(stops), waits)
+                    }
+                    _ => (None, waits),
+                };
                 let (what, of) = split(waits);
+                let (of, told) = match of.split_once(" told ") {
+                    Some((of, slots)) => {
+                        let slots = actor.slots(slots)?;
+                        let [how, text] = slots[..] else {
+                            return Err("expected: told X TEXT".into());
+                        };
+                        (of, Some((how, text)))
+                    }
+                    None => (of, None),
+                };
                 let waits = match what {
                     "" => Waits::Nothing,
                     "ready" => Waits::Ready(self.target(actor, of)?),
@@ -447,7 +492,12 @@ impl Reader {
                     None if kept => Interrupt::Keep,
                     None => Interrupt::Drop,
                 };
-                Op::Await(Await { waits, interrupt })
+                Op::Await(Await {
+                    waits,
+                    interrupt,
+                    stops,
+                    told,
+                })
             }
             "take" => {
                 let (task, slots) = split(before);
@@ -458,7 +508,8 @@ impl Reader {
             "give" => Op::Give(actor.exprs(rest)?),
             "throw" => Op::Throw(actor.exprs(rest)?),
             "quit" => Op::Quit,
-            "fail" => Op::Fail,
+            "fail" if rest.is_empty() => Op::Fail(None),
+            "fail" => Op::Fail(Some(actor.expr(rest)?)),
             "may-fail" => Op::MayFail,
             "else" => {
                 let here = actor.code.len();
@@ -484,9 +535,18 @@ impl Reader {
                 None => {
                     actor.code.push(Op::Give(vec![]));
                     for (line, at, label) in self.gotos.drain(..) {
-                        let to = self.labels.get(&label);
-                        let to = to.ok_or(format!("line {line} goes to unknown label {label}"))?;
-                        patch(&mut actor.code[at], *to);
+                        let (stops, label) = match label.strip_prefix('?') {
+                            Some(label) => (true, label),
+                            None => (false, label.as_str()),
+                        };
+                        let to = self.labels.get(label);
+                        let to = *to.ok_or(format!("line {line} goes to unknown label {label}"))?;
+                        match &mut actor.code[at] {
+                            Op::Await(Await { stops: edge, .. }) | Op::Fork(.., edge) if stops => {
+                                edge.as_mut().expect("an edge").1 = to;
+                            }
+                            op => patch(op, to),
+                        }
                     }
                     self.labels.clear();
                     return Ok(None);
@@ -596,6 +656,7 @@ pub(super) fn parse(input: &str) -> Result<Model, String> {
         fewer: false,
         restarts: None,
         limited: false,
+        causes: false,
         states: DEFAULT_STATES,
     };
     let mut pending = Vec::new();
@@ -688,6 +749,8 @@ pub(super) fn parse(input: &str) -> Result<Model, String> {
             ));
         }
     }
+    let mut code = model.actors.iter().flat_map(|actor| &actor.code);
+    model.causes = code.any(|op| matches!(op, Op::Await(Await { told: Some(_), .. })));
     Ok(model)
 }
 

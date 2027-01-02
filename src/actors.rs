@@ -69,7 +69,6 @@ enum Waits {
     Done(Target),
     /// Until no other actor has anything left to do.
     Drain,
-    /// The same, and every actor that was stopped has ended.
     /// Until the task in this local has ended.
     Join(usize),
     /// Until the tasks of this scope have ended.
@@ -91,7 +90,15 @@ enum Interrupt {
 struct Await {
     waits: Waits,
     interrupt: Interrupt,
+    stops: Stops,
+    /// Gets how the actor failed for good: 1 in its first start, 2 later, or else
+    /// 0. The second local gets the text of the error that says so.
+    told: Option<(usize, usize)>,
 }
+
+/// Where the code goes when a task of an open block has failed, and how many
+/// cleanups are running there, one inside the other.
+type Stops = Option<(u32, usize)>;
 
 /// Where a failure goes, and the locals that get its values.
 type Other = Option<(usize, Vec<usize>)>;
@@ -108,7 +115,16 @@ enum Op {
     Join(usize, Vec<Part>),
     Spawn(usize, usize, Vec<Expr>),
     /// Starts the code there as a task of a scope.
-    Fork(usize, usize, u32),
+    Fork(usize, usize, u32, Stops),
+    /// Opens a block: a failed task in this scope stops the code inside it.
+    Open(u32, u32),
+    /// Its code is over. If the value is not 0, its tasks are cancelled. Scopes
+    /// up to the last number were inside it, and their tasks belong to it now.
+    Close(u32, Expr, u32),
+    /// The block ends, whatever its tasks did.
+    Forget(u32),
+    /// The task is stored: it goes to this scope, and its result outlives it.
+    Keep(usize, u32),
     /// Takes no more mail. What was accepted is still handled.
     Stop(Target),
     /// Stops the newest actor that has not ended. The local gets its number, or -1.
@@ -127,7 +143,8 @@ enum Op {
     Throw(Vec<Expr>),
     /// The end of a cleanup after a cancellation.
     Quit,
-    Fail,
+    /// The text says why, for those who ask for the end of the actor.
+    Fail(Option<Expr>),
     MayFail,
     UnlessJump(Expr, usize),
     Jump(usize),
@@ -185,6 +202,8 @@ struct Model {
     restarts: Option<u32>,
     /// The time for the cleanup before a restart can run out.
     limited: bool,
+    /// Somebody asks why an actor has failed.
+    causes: bool,
     states: usize,
 }
 
@@ -433,17 +452,26 @@ mod tests {
                 }
                 input += "receive m\n";
                 let task = rich && pick(2) == 0;
+                let block = task && pick(2) == 0;
+                // A failed task of a block sends the code to its end.
+                let (scope, stops) = match block {
+                    true => ("5 stops 0 out", "stops 0 out"),
+                    false => ("", ""),
+                };
+                if block {
+                    input += "open 5 0\nlet k 1\ntask u 5\nif m == 2\nawait\nend\nthrow 3\nend\n";
+                }
                 if task {
                     let (await_, last) = match pick(3) {
                         0 => ("await else undo", "label undo\nset x x + 1\nquit"),
-                        1 => ("await", "throw"),
+                        1 => ("await", "throw 4"),
                         _ => ("", "set x x + m"),
                     };
-                    input += &format!("task t\n{await_}\n{last}\nend\n");
+                    input += &format!("task t {scope}\n{await_}\n{last}\nend\n");
                 }
                 for _ in 0..1 + pick(4) {
                     input += &match pick(if rich { 8 } else { 6 }) {
-                        0 => "await\n".to_string(),
+                        0 => format!("await {stops}\n"),
                         1 => "set x x + m\n".into(),
                         2 => "may-fail\n".into(),
                         6 => "if x == 2\nthrow\nend\n".into(),
@@ -454,7 +482,11 @@ mod tests {
                     };
                 }
                 if task && pick(2) == 0 {
-                    input += "await task t\ntake t\n";
+                    input += &format!("await {stops} task t\ntake t\n");
+                }
+                if block {
+                    input += "let k 0\nlabel out\nclose 5 6 k\nawait tasks 5 kept\n";
+                    input += "hear 5 else bad c\ngoto fine\nlabel bad\nprint c\nlabel fine\n";
                 }
                 input += "end\n";
             }
@@ -872,6 +904,230 @@ take out";
         }
     }
 
+    /// A block with two tasks and this code in it. `hear` prints what it ends with.
+    fn block(first: &str, second: &str, code: &str) -> Vec<String> {
+        alone(
+            "serial",
+            &format!(
+                "open 5 0
+handler wrong c
+task a 5 stops 0 out
+{first}
+end
+task b 5 stops 0 out
+{second}
+end
+{code}
+let k 0
+goto close
+label wrong
+let k 1
+goto close
+label out
+let k 1
+label close
+handler none
+close 5 6 k
+await tasks 5 else again
+hear 5 else lost c
+print \"ok \"
+goto over
+label lost
+print \"lost\", c, \" \"
+goto over
+label again
+close 5 6 1
+await tasks 5 kept
+forget 5
+quit
+label over"
+            ),
+        )
+    }
+
+    #[test]
+    fn a_failed_task_ends_its_block() {
+        let waits = "await else undo\nawait else undo\nprint \"b\"\ngive\nlabel undo\nprint \"undo \"\nquit";
+        // The other task is cancelled, and the code stops at its wait.
+        let all = block("throw 7", waits, "await stops 0 out task b\nprint \"no\"");
+        // Only a task that was over before is taken.
+        let none = |o: &String| !o.replace("bno", "").contains("no");
+        assert!(all.iter().all(none), "{all:?}");
+        assert!(
+            all.iter().all(|o| o.matches("lost7 ").count() == 2),
+            "{all:?}"
+        );
+        assert!(all.iter().any(|o| o.contains("undo ")), "{all:?}");
+        // Code that comes to no wait goes on to its end.
+        let all = block("throw 7", "give", "print \"end \"");
+        assert_eq!(all, [r#""end lost7 end lost7 ""#]);
+        // The first failure counts.
+        let all = block("throw 7", "throw 8", "await stops 0 out tasks 5");
+        assert!(all.contains(&r#""lost7 lost8 ""#.to_string()), "{all:?}");
+        // Without a failure the block waits for its tasks.
+        let all = block("await\nprint \"a \"", "give", "");
+        assert_eq!(all, [r#""a ok a ok ""#]);
+        // A panic cannot be caught.
+        let all = block("fail", "give", "");
+        assert_eq!(all, [r#""""#]);
+    }
+
+    #[test]
+    fn a_result_that_is_there_comes_before_the_stop() {
+        // The code can take the error of the task that it waited for.
+        let code =
+            "await stops 0 out task a\ntake a else took c\nlabel took\nprint \"took\", c, \" \"";
+        assert_eq!(
+            block("throw 7", "give", code),
+            [r#""took7 lost7 took7 lost7 ""#]
+        );
+        // Then no task can be started any more: the code stops right there.
+        let code = format!("{code}\ntask c 5 stops 0 out\nprint \"c\"\nend\nprint \"no\"");
+        assert_eq!(
+            block("throw 7", "give", &code),
+            [r#""took7 lost7 took7 lost7 ""#]
+        );
+    }
+
+    #[test]
+    fn main_does_not_take_a_task_that_its_block_has_cancelled() {
+        let input = "actors 1
+outputs
+actor Main serial program
+receive m
+open 5 0
+task a 5
+await
+throw 7
+end
+task b 5
+give 1
+end
+await stops 0 out task b
+take b v else gone c
+print \"b \"
+goto out
+label gone
+print \"no \"
+label out
+close 5 6 1
+await tasks 5 kept
+hear 5 else lost c
+label lost
+print \"lost\", c
+end
+mail Main 1";
+        assert_eq!(outputs(input), [r#""b lost0""#, r#""lost7""#]);
+    }
+
+    #[test]
+    fn code_that_fails_by_itself_cancels_the_tasks_of_its_block() {
+        let waits = "await else undo\nlabel undo\nprint \"undo \"\nquit";
+        let all = block("give", waits, "await stops 0 out task a\ngoto wrong");
+        // Its own error is the one that goes on, and nothing of the block counts.
+        assert!(all.iter().all(|o| o.matches("ok ").count() == 2), "{all:?}");
+        // A task that fails only then is not heard.
+        let fails = "await else undo\nawait else undo\nthrow 7\nlabel undo\nthrow 8";
+        let all = block("give", fails, "await stops 0 out task a\ngoto wrong");
+        assert!(all.contains(&r#""ok ok ""#.to_string()), "{all:?}");
+        assert!(all.iter().all(|o| !o.contains("lost8")), "{all:?}");
+    }
+
+    #[test]
+    fn a_cleanup_is_not_stopped_by_a_block_around_it() {
+        let inside = |depth| {
+            format!(
+                "open 5 {depth}
+task a 5
+throw 7
+end
+await kept
+print \"on \"
+await stops 1 out kept
+print \"end \"
+label out
+close 5 6 0
+await tasks 5 kept
+hear 5 else lost c
+label lost
+print \"lost\", c, \" \""
+            )
+        };
+        // Opened outside of the cleanup, or in it.
+        assert_eq!(
+            alone("serial", &inside(0)),
+            [r#""on end lost7 on end lost7 ""#]
+        );
+        let all = alone("serial", &inside(1));
+        assert!(
+            all.contains(&r#""on lost7 on lost7 ""#.to_string()),
+            "{all:?}"
+        );
+    }
+
+    #[test]
+    fn a_stored_task_outlives_its_block() {
+        let code = "open 5 0
+task a 5
+give m
+end
+keep a 5
+close 5 6 0
+await tasks 5 kept
+hear 5 else lost c
+label lost
+await task a
+take a v
+print v";
+        assert_eq!(alone("serial", code), [r#""12""#]);
+        let (broken, text) = (code.replace("keep a 5\n", ""), "forgotten");
+        let input = format!("actors 1\nactor A serial\nreceive m\n{broken}\nend\nmail A 1");
+        assert!(check(&input, false).is_err(), "{text}");
+    }
+
+    #[test]
+    fn whoever_waits_for_a_failed_actor_hears_why() {
+        let input = "actors 1
+outputs
+restarts 1
+text 1 \"no good\"
+text 2 \"asked\"
+actor A serial started
+starting again id
+if id == 1
+fail 1
+end
+end
+receive m
+if m == 1
+throw 5, 2
+end
+end
+actor Main serial
+receive m
+spawn a A 1
+await ready @a told how why
+print how, \" \", text why, \"|\"
+spawn b A 2
+send A@b m
+send A@b m
+stop @b
+await done @b told how why
+print how, \" \", text why
+end
+mail Main 1";
+        assert_eq!(
+            outputs(input),
+            [
+                // Its failures can also be far apart.
+                r#""1 actor A failed to start: no good|0 <text 0>""#,
+                r#""1 actor A failed to start: no good|2 actor A failed: asked""#
+            ]
+        );
+        let all = outputs(&input.replace("mail Main 1", "mail Main 2"));
+        assert_eq!(all, [r#""1 actor A failed to start: no good|0 <text 0>""#]);
+    }
+
     #[test]
     fn a_failure_lets_the_others_clean_up() {
         let code = "if m == 2
@@ -891,6 +1147,40 @@ print \"undo\", x";
         // Not even for the rest, if it is in a cleanup.
         let panics = code.replace("await kept", "fail");
         assert_eq!(alone("concurrent", &panics), [r#""""#, r#""on ""#]);
+    }
+
+    #[test]
+    fn a_restart_waits_for_a_cleanup_that_cancels_a_task() {
+        // The first message fails while the second is in its cleanup.
+        let input = "actors 1
+outputs
+restarts 3
+actor A concurrent
+starting again
+if again == 1
+print \"again \"
+end
+end
+receive m
+if m == 1
+await
+throw
+end
+await kept
+task a 1
+await
+end
+cancel-tasks 1
+await tasks 1 kept
+print \"clean \"
+end
+mail A 1
+mail A 2";
+        let all = outputs(input);
+        assert!(all.contains(&r#""clean again ""#.to_string()), "{all:?}");
+        // The start hook is never lost, and never runs before the cleanup is over.
+        assert!(all.iter().all(|o| o.contains("again")), "{all:?}");
+        assert!(all.iter().all(|o| !o.contains("forever")), "{all:?}");
     }
 
     #[test]

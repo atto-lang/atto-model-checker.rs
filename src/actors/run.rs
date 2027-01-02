@@ -2,7 +2,7 @@
 //!
 //! A receive, a hook and a task are each a frame. Only one frame of an actor runs
 //! at a time, until it awaits or ends.
-use super::{Await, Expr, Interrupt, Model, Op, Part, Place, Target, Waits};
+use super::{Await, Expr, Interrupt, Model, Op, Part, Place, Stops, Target, Waits};
 
 pub(super) const MAX_INTERNAL: usize = 10_000;
 /// The number of the first text that a run puts together.
@@ -33,7 +33,8 @@ enum Role {
 enum Outcome {
     Value(Mail),
     Thrown(Mail),
-    Panicked,
+    /// The text that says why, or 0.
+    Panicked(i64),
     Cancelled,
 }
 
@@ -42,12 +43,19 @@ struct Settled {
     id: u32,
     parent: u32,
     scope: u32,
+    /// Its result outlives its scope.
+    kept: bool,
+    /// Its scope has dealt with its failure.
+    heard: bool,
     outcome: Outcome,
 }
 
 impl Settled {
     fn failed(&self) -> bool {
-        matches!(self.outcome, Outcome::Thrown(_) | Outcome::Panicked)
+        !self.heard && matches!(self.outcome, Outcome::Thrown(_) | Outcome::Panicked(_))
+    }
+    fn panicked(&self) -> bool {
+        matches!(self.outcome, Outcome::Panicked(_))
     }
 }
 
@@ -62,6 +70,27 @@ enum Wait {
     Tasks(u32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Unwinding {
+    block: Option<u32>,
+    depth: u32,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Block {
+    scope: u32,
+    /// How many cleanups were running when it was opened.
+    depth: u32,
+    /// What its first failed task ended with.
+    failed: Option<Outcome>,
+    finishing: bool,
+    cancelling: bool,
+    /// Its own failure has stopped its code.
+    stopped: bool,
+    /// What the frame was doing when that happened.
+    outer: Option<Unwinding>,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct Frame {
     id: u32,
@@ -69,6 +98,16 @@ pub(super) struct Frame {
     parent: Option<u32>,
     /// Which scope of the parent it belongs to.
     scope: u32,
+    kept: bool,
+    /// The blocks that it is in, the outermost first.
+    open: Vec<Block>,
+    /// It runs its cleanup because of a cancellation or of a block, which began
+    /// with so many cleanups running.
+    unwinding: Option<Unwinding>,
+    /// Where a failed task of a block sends it from its wait.
+    stops: Stops,
+    /// A failed task has ended its wait.
+    cut: bool,
     pc: usize,
     wait: Wait,
     /// What a cancellation does while the frame waits.
@@ -115,6 +154,10 @@ pub(super) struct Actor {
     settled: Vec<Settled>,
     /// Counted only if the model limits it.
     failures: u32,
+    /// The text of the last error, and how the actor failed for good. Both are 0
+    /// if the model never asks.
+    cause: i64,
+    ending: i64,
     inbox: Vec<Mail>,
     staged: Vec<(usize, Mail)>,
 }
@@ -130,6 +173,7 @@ pub(super) struct State {
 pub(super) enum Label {
     Start(usize),
     Resume(usize, u32),
+    Stop(usize, u32),
     Cancel(usize, u32),
     Run(usize, bool),
     Finish(usize),
@@ -142,7 +186,11 @@ pub(super) enum Label {
 impl Label {
     fn actor(self) -> usize {
         match self {
-            Label::Start(a) | Label::Resume(a, _) | Label::Cancel(a, _) | Label::Run(a, _) => a,
+            Label::Start(a)
+            | Label::Resume(a, _)
+            | Label::Stop(a, _)
+            | Label::Cancel(a, _)
+            | Label::Run(a, _) => a,
             Label::Finish(a) | Label::Restart(a) | Label::GiveUp(a) | Label::Expire(a) => a,
         }
     }
@@ -202,10 +250,13 @@ enum Next {
     Stop(usize),
     SealNewest(usize),
     Spawn(usize, usize, Mail),
-    Fork(usize, usize, u32),
-    Await(Wait, Interrupt),
+    Fork(usize, usize, u32, Stops),
+    Await(Wait, Interrupt, Stops),
     CancelTasks(u32),
     CancelTask(u32),
+    /// A task goes to another scope, and may be stored.
+    Move(i64, u32, bool),
+    Close(u32, bool, u32),
     MayFail,
     End(Outcome),
     /// Runs on without any effect.
@@ -241,20 +292,20 @@ impl Model {
                         "false"
                     }
                 }
-                Part::Word(e) => {
-                    let number = eval(e, reads)?;
-                    let joined = self.joined.borrow();
-                    let at = number
-                        .checked_sub(JOINED)
-                        .and_then(|at| usize::try_from(at).ok());
-                    match at.and_then(|at| joined.get(at)).or(self.texts.get(&number)) {
-                        Some(t) => text += t,
-                        None => text += &format!("<text {number}>"),
-                    }
-                }
+                Part::Word(e) => text += &self.text(eval(e, reads)?),
             }
         }
         Ok(text)
+    }
+    /// The text with this number.
+    fn text(&self, number: i64) -> String {
+        let joined = self.joined.borrow();
+        let at = number.checked_sub(JOINED);
+        let at = at.and_then(|at| usize::try_from(at).ok());
+        match at.and_then(|at| joined.get(at)).or(self.texts.get(&number)) {
+            Some(text) => text.clone(),
+            None => format!("<text {number}>"),
+        }
     }
     /// The number of a text. Equal texts have the same one.
     fn number_of(&self, text: String) -> i64 {
@@ -276,7 +327,7 @@ impl Model {
             match self.one(kinds, actor, frame) {
                 Ok(None) => {}
                 Ok(Some(next)) => return next,
-                Err(Fault::Panic) => return Next::End(Outcome::Panicked),
+                Err(Fault::Panic) => return Next::End(Outcome::Panicked(0)),
                 Err(fault) => match frame.handler.take() {
                     Some((pc, slot)) => {
                         frame.pc = pc;
@@ -387,7 +438,7 @@ impl Model {
                         }
                         (values, slots)
                     }
-                    (Outcome::Panicked | Outcome::Cancelled, _) => return Err(Fault::Panic),
+                    (Outcome::Panicked(_) | Outcome::Cancelled, _) => return Err(Fault::Panic),
                 };
                 for (slot, value) in slots.iter().zip(values) {
                     frame.locals[*slot] = value;
@@ -397,14 +448,24 @@ impl Model {
             Op::Hear(scope, other) => {
                 let (parent, scope) = (frame.id, *scope);
                 let of = |t: &Settled| t.parent == parent && t.scope == scope;
-                let failures = actor.settled.iter().filter(|t| of(t) && t.failed());
-                let failures: Vec<Outcome> = failures.map(|t| t.outcome.clone()).collect();
-                actor.settled.retain(|t| !of(t));
-                if failures.contains(&Outcome::Panicked) {
-                    return Err(Fault::Panic);
-                }
-                let Some(Outcome::Thrown(values)) = failures.into_iter().next() else {
-                    return Ok(None);
+                let panicked = actor.settled.iter().any(|t| of(t) && t.panicked());
+                let mut failures = actor.settled.iter().filter(|t| of(t) && t.failed());
+                let unheard = failures.next().map(|t| t.outcome.clone());
+                forget(actor, parent, scope);
+                let failure = match frame.open.iter().position(|b| b.scope == scope) {
+                    Some(at) => {
+                        let block = frame.open.remove(at);
+                        // Code that failed by itself keeps its own failure.
+                        let counts = !block.cancelling || block.stopped;
+                        block.failed.filter(|_| counts)
+                    }
+                    None => unheard,
+                };
+                let values = match failure {
+                    _ if panicked => return Err(Fault::Panic),
+                    Some(Outcome::Panicked(_)) => return Err(Fault::Panic),
+                    Some(Outcome::Thrown(values)) => values,
+                    _ => return Ok(None),
                 };
                 let Some((to, slots)) = other else {
                     return Ok(Some(Next::End(Outcome::Thrown(values))));
@@ -415,15 +476,24 @@ impl Model {
                 }
                 return Ok(None);
             }
-            Op::Hand(task, scope) => {
-                let id = locals[*task];
-                let mut frames = actor.frames.iter_mut();
-                let mut settled = actor.settled.iter_mut();
-                if let Some(task) = frames.find(|f| i64::from(f.id) == id) {
-                    task.scope = *scope;
-                } else if let Some(task) = settled.find(|t| i64::from(t.id) == id) {
-                    task.scope = *scope;
-                }
+            Op::Hand(task, scope) => Next::Move(locals[*task], *scope, false),
+            Op::Keep(task, scope) => Next::Move(locals[*task], *scope, true),
+            Op::Open(scope, depth) => {
+                frame.open.push(Block {
+                    scope: *scope,
+                    depth: *depth,
+                    failed: None,
+                    finishing: false,
+                    cancelling: false,
+                    stopped: false,
+                    outer: None,
+                });
+                return Ok(None);
+            }
+            Op::Close(scope, cancel, last) => Next::Close(*scope, value(cancel)? != 0, *last),
+            Op::Forget(scope) => {
+                forget(actor, frame.id, *scope);
+                frame.open.retain(|b| b.scope != *scope);
                 return Ok(None);
             }
             Op::Set(var, e) => Next::Write(*var, value(e)?),
@@ -443,14 +513,19 @@ impl Model {
                 }
                 Next::Spawn(*slot, *def, all(values)?)
             }
-            Op::Fork(slot, pc, scope) => Next::Fork(*slot, *pc, *scope),
+            Op::Fork(slot, pc, scope, stops) => Next::Fork(*slot, *pc, *scope, *stops),
             Op::Stop(t) => Next::Stop(target(t)?),
             Op::SealNewest(slot) => Next::SealNewest(*slot),
             Op::CancelTasks(scope) => Next::CancelTasks(*scope),
             Op::CancelTask(slot) => {
                 Next::CancelTask(u32::try_from(locals[*slot]).map_err(|_| Fault::Panic)?)
             }
-            Op::Await(Await { waits, interrupt }) => {
+            Op::Await(Await {
+                waits,
+                interrupt,
+                stops,
+                told: _,
+            }) => {
                 let wait = match waits {
                     Waits::Nothing => Wait::Nothing,
                     Waits::Ready(t) => Wait::Ready(target(t)?),
@@ -461,12 +536,18 @@ impl Model {
                         Wait::Join(u32::try_from(locals[*slot]).map_err(|_| Fault::Panic)?)
                     }
                 };
-                Next::Await(wait, *interrupt)
+                Next::Await(wait, *interrupt, *stops)
             }
             Op::Give(values) => Next::End(Outcome::Value(all(values)?)),
             Op::Throw(values) => Next::End(Outcome::Thrown(all(values)?)),
             Op::Quit => Next::End(Outcome::Cancelled),
-            Op::Fail => Next::End(Outcome::Panicked),
+            Op::Fail(why) => {
+                let why = match why {
+                    Some(why) if self.causes => value(why)?,
+                    _ => 0,
+                };
+                Next::End(Outcome::Panicked(why))
+            }
             Op::MayFail => Next::MayFail,
         }))
     }
@@ -492,6 +573,8 @@ impl Model {
             frames: vec![],
             settled: vec![],
             failures: 0,
+            cause: 0,
+            ending: 0,
             inbox,
             staged: vec![],
         };
@@ -501,6 +584,7 @@ impl Model {
     /// A new incarnation. Nothing else of the actor can run before its start hook
     /// has ended, so the hook runs at once.
     fn begin(&self, actor: &mut Actor, again: bool) {
+        actor.cause = 0;
         let Some((pc, slots)) = &self.actors[actor.def].starting else {
             actor.phase = Phase::Open;
             actor.ready = true;
@@ -530,6 +614,11 @@ impl Model {
             role,
             parent: None,
             scope: 0,
+            kept: false,
+            open: vec![],
+            unwinding: None,
+            stops: None,
+            cut: false,
             pc,
             wait: Wait::Nothing,
             interrupt: Interrupt::Drop,
@@ -593,6 +682,41 @@ impl Model {
         }
     }
 
+    /// Whether a failed task of a block may end the wait of this frame now. A
+    /// result that is there comes first.
+    fn stops(&self, state: &State, id: usize, frame: &Frame) -> bool {
+        frame.closing.is_none()
+            && frame.due(frame.stops).is_some()
+            && (frame.cut
+                || frame.wait == Wait::Nothing
+                || !self.over(state, id, frame)
+                || self.robbed(state, id, frame))
+    }
+    /// Whether `main` waits for a task that was cancelled. That is no result.
+    fn robbed(&self, state: &State, id: usize, frame: &Frame) -> bool {
+        self.actors[state.actors[id].def].at_once && state.actors[id].cancelled(frame.wait)
+    }
+
+    /// How an actor failed for good, and the text of the error for those who ask.
+    fn ending(&self, state: &State, id: usize) -> (i64, i64) {
+        let actor = &state.actors[id];
+        let how = match actor.ending {
+            0 => return (0, 0),
+            1 => "failed to start",
+            _ => "failed",
+        };
+        let mut text = format!("actor {} {how}", self.actors[actor.def].name);
+        let why = match actor.cause {
+            0 => String::new(),
+            number => self.text(number),
+        };
+        if !why.is_empty() {
+            text += ": ";
+            text += &why;
+        }
+        (actor.ending, self.number_of(text))
+    }
+
     fn kinds(state: &State) -> Vec<usize> {
         state.actors.iter().map(|a| a.def).collect()
     }
@@ -621,8 +745,15 @@ impl Model {
                     out.push(Label::Start(id));
                 }
                 let ready = actor.frames.iter();
-                let ready = ready.filter(|f| f.closing.is_none() && self.over(state, id, f));
+                let ready = ready.filter(|f| {
+                    f.closing.is_none()
+                        && !f.cut
+                        && self.over(state, id, f)
+                        && !(f.due(f.stops).is_some() && self.robbed(state, id, f))
+                });
                 out.extend(ready.map(|f| Label::Resume(id, f.id)));
+                let stopped = actor.frames.iter().filter(|f| self.stops(state, id, f));
+                out.extend(stopped.map(|f| Label::Stop(id, f.id)));
                 if actor.phase == Phase::Open && actor.sealed && self.idle(state, id) {
                     out.push(Label::Finish(id));
                 }
@@ -714,6 +845,7 @@ impl Model {
             Label::GiveUp(_) => format!("{who} has failed too often and ends for good"),
             Label::Expire(_) => format!("{who} has no more time for its cleanup"),
             Label::Resume(_, t) => format!("{who} resumes {}", named(t)),
+            Label::Stop(_, t) => format!("{who} stops {}, as a task in its scope failed", named(t)),
             Label::Cancel(_, t) => format!("{who} loses {} to cancellation", named(t)),
             Label::Run(id, fails) => {
                 let running = actor.running.as_ref().expect("a run label has a frame");
@@ -745,6 +877,8 @@ impl Model {
                     Next::Fork(..) => format!("{who} starts a task in {}", frame(running)),
                     Next::CancelTasks(_) => format!("{who} cancels the tasks that are left"),
                     Next::CancelTask(_) => format!("{who} cancels a task"),
+                    Next::Move(..) => format!("{who} moves a task to another scope"),
+                    Next::Close(..) => format!("{who} comes to the end of a task scope"),
                     Next::Await(..) => {
                         let commits = if self.commit_at_await {
                             " (state and mail commit)"
@@ -793,6 +927,61 @@ struct Turn<'a> {
     touched: Vec<usize>,
     /// Something that the model does not describe has happened.
     lost: bool,
+}
+
+impl Actor {
+    /// Whether this is a wait for a task that was cancelled.
+    fn cancelled(&self, wait: Wait) -> bool {
+        let of = |t: &Settled| wait == Wait::Join(t.id) && t.outcome == Outcome::Cancelled;
+        self.settled.iter().any(of)
+    }
+}
+
+impl Frame {
+    /// Whether a cancellation ends its wait.
+    fn interruptible(&self) -> bool {
+        self.interrupt != Interrupt::Keep && self.unwinding.is_none()
+    }
+    /// The outermost block with a failed task that stops the code there. A cleanup
+    /// that is running ends first, unless the block was opened by that cleanup.
+    fn due(&self, stops: Stops) -> Option<usize> {
+        let (depth, _) = stops?;
+        self.open.iter().position(|block| {
+            block.failed.is_some()
+                && !block.finishing
+                && block.depth == depth
+                && self.unwinding.is_none_or(|u| depth > u.depth)
+        })
+    }
+    /// Leaves the code of that block. Its cleanup comes next.
+    fn stop(&mut self, stops: Stops) {
+        let (Some(at), Some((depth, to))) = (self.due(stops), stops) else {
+            return;
+        };
+        let block = &mut self.open[at];
+        block.outer = self.unwinding.take();
+        self.unwinding = Some(Unwinding {
+            block: Some(block.scope),
+            depth,
+        });
+        self.pc = to;
+        self.wait = Wait::Nothing;
+        self.interrupt = Interrupt::Keep;
+        self.handler = None;
+        (self.stops, self.cut) = (None, false);
+    }
+}
+
+/// Drops the results of a scope, except for those that are stored.
+fn forget(actor: &mut Actor, parent: u32, scope: u32) {
+    let of = |t: &Settled| t.parent == parent && t.scope == scope;
+    actor
+        .settled
+        .retain(|t| !of(t) || (t.kept && !t.panicked()));
+    for task in actor.settled.iter_mut().filter(|t| of(t)) {
+        task.scope = 0;
+        task.heard = true;
+    }
 }
 
 impl Turn<'_> {
@@ -852,6 +1041,17 @@ impl Turn<'_> {
                 }
                 let mut frame = actor.frames.remove(at);
                 let wait = std::mem::replace(&mut frame.wait, Wait::Nothing);
+                let op = &model.actors[state.actors[label.actor()].def].code[frame.pc - 1];
+                if let (
+                    Op::Await(Await {
+                        told: Some((how, text)),
+                        ..
+                    }),
+                    Wait::Ready(of) | Wait::Done(of),
+                ) = (op, wait)
+                {
+                    (frame.locals[*how], frame.locals[*text]) = model.ending(state, of);
+                }
                 actor.running = Some(frame);
                 match wait {
                     Wait::Nothing | Wait::Join(_) | Wait::Tasks(_) => {}
@@ -859,6 +1059,17 @@ impl Turn<'_> {
                     Wait::Drain => {
                         self.touched.extend((0..others).chain([SPAWNED]));
                     }
+                }
+            }
+            Label::Stop(_, wanted) => {
+                let actor = self.actor();
+                let at = actor.frames.iter().position(|f| f.id == wanted)?;
+                let mut frame = actor.frames.remove(at);
+                let (stops, wait) = (frame.stops, frame.wait);
+                frame.stop(stops);
+                actor.running = Some(frame);
+                if let Wait::Ready(target) | Wait::Done(target) = wait {
+                    self.touched.push(target);
                 }
             }
             Label::Cancel(_, wanted) => {
@@ -930,7 +1141,8 @@ impl Turn<'_> {
                 started.parent = (!self.of().at_once).then_some(self.id);
                 self.next.actors.push(started);
             }
-            Next::Fork(slot, pc, scope) => {
+            Next::Fork(_, _, _, stops) if frame.due(stops).is_some() => frame.stop(stops),
+            Next::Fork(slot, pc, scope, _) => {
                 let parent = frame.id;
                 self.actor().running = Some(frame);
                 let mut task = model.frame(self.actor(), Role::Task, pc);
@@ -944,27 +1156,86 @@ impl Turn<'_> {
                 self.actor().running = Some(frame);
                 return Some(());
             }
-            Next::CancelTasks(scope) => {
-                let id = frame.id;
-                self.cancel_tasks(id, Some(scope));
+            Next::CancelTasks(scope) => frame = self.cancel_own(frame, scope)?,
+            Next::CancelTask(task) => {
+                self.actor().running = Some(frame);
+                self.cancel(task);
+                frame = self.actor().running.take()?;
             }
-            Next::CancelTask(task) => self.cancel(task),
-            Next::Await(wait, interrupt) => {
+            Next::Move(task, scope, keep) => {
+                let actor = self.actor();
+                let mut frames = actor.frames.iter_mut();
+                let mut settled = actor.settled.iter_mut();
+                let mut failed = None;
+                if let Some(task) = frames.find(|f| i64::from(f.id) == task) {
+                    task.scope = scope;
+                    task.kept |= keep;
+                } else if let Some(task) = settled.find(|t| i64::from(t.id) == task) {
+                    task.scope = scope;
+                    task.kept |= keep;
+                    failed = task.failed().then(|| task.outcome.clone());
+                }
+                let block = frame.open.iter_mut().find(|b| b.scope == scope);
+                if let Some(block) = block {
+                    if let (None, false) = (&block.failed, block.cancelling) {
+                        block.failed = failed;
+                    }
+                    if block.failed.is_some() {
+                        frame = self.cancel_own(frame, scope)?;
+                    }
+                }
+            }
+            Next::Close(scope, cancel, last) => {
+                let id = frame.id;
+                let at = frame.open.iter().position(|b| b.scope == scope)?;
+                frame.open.truncate(at + 1);
+                let block = &mut frame.open[at];
+                block.finishing = true;
+                block.cancelling = cancel;
+                let stopped = |u: &Unwinding| u.block == Some(scope);
+                block.stopped = frame.unwinding.as_ref().is_some_and(stopped);
+                if block.stopped {
+                    frame.unwinding = block.outer;
+                }
+                let inside = scope..last.max(scope + 1);
+                let actor = self.actor();
+                for task in &mut actor.settled {
+                    if task.parent == id && inside.contains(&task.scope) {
+                        task.scope = scope;
+                    }
+                }
+                for task in &mut actor.frames {
+                    if task.parent == Some(id) && inside.contains(&task.scope) {
+                        task.scope = scope;
+                    }
+                }
+                if cancel {
+                    frame = self.cancel_own(frame, scope)?;
+                }
+            }
+            Next::Await(wait, interrupt, stops) => {
                 if model.commit_at_await {
                     self.commit();
                 }
                 let id = frame.id;
                 frame.wait = wait;
                 frame.interrupt = interrupt;
-                let interrupted = frame.cancelled && interrupt != Interrupt::Keep;
+                frame.stops = stops;
+                let interrupted = frame.cancelled && frame.interruptible();
+                let due = frame.due(stops).is_some();
+                if let (true, Wait::Ready(target) | Wait::Done(target)) = (due, wait) {
+                    self.touched.push(target);
+                }
                 self.park(frame);
                 if interrupted {
                     self.interrupt(id);
+                } else if due {
+                    self.cut(id, true);
                 }
                 return Some(());
             }
             Next::MayFail => {
-                self.leave(frame, Outcome::Panicked);
+                self.leave(frame, Outcome::Panicked(0));
                 return Some(());
             }
             Next::End(outcome) => {
@@ -1013,7 +1284,7 @@ impl Turn<'_> {
     /// The last turn of a frame is over.
     fn leave(&mut self, mut frame: Frame, outcome: Outcome) {
         let completed = matches!(outcome, Outcome::Value(_));
-        let panicked = outcome == Outcome::Panicked;
+        let panicked = matches!(outcome, Outcome::Panicked(_));
         let task = frame.role == Role::Task;
         if task {
             if panicked && !frame.cancelled {
@@ -1054,21 +1325,35 @@ impl Turn<'_> {
         // What a task failed with, and nobody awaited, is the failure of the frame.
         let mut settled = self.actor().settled.iter();
         let unheard = settled.find(|t| t.parent == frame.id && t.failed());
-        if let Some(failure) = unheard.map(|t| &t.outcome) {
+        if let Some(failure) = unheard {
             let completed = matches!(outcome, Outcome::Value(_));
-            if completed || (!task && *failure == Outcome::Panicked) {
-                outcome = failure.clone();
+            if completed || (!task && failure.panicked()) {
+                outcome = failure.outcome.clone();
+                if task && failure.panicked() && self.model.causes {
+                    let text = "task failed or cancelled: Operation canceled".to_string();
+                    outcome = Outcome::Panicked(self.model.number_of(text));
+                }
             }
+        }
+        if task && frame.cancelled && !matches!(outcome, Outcome::Value(_)) {
+            outcome = Outcome::Cancelled;
         }
         self.actor().settled.retain(|t| t.parent != frame.id);
         if let (true, Some(parent)) = (task, frame.parent) {
-            self.actor().settled.push(Settled {
+            let ended = Settled {
                 id: frame.id,
                 parent,
                 scope: frame.scope,
+                kept: frame.kept,
+                heard: false,
                 outcome,
-            });
+            };
+            let failure = ended.failed().then(|| ended.outcome.clone());
+            self.actor().settled.push(ended);
             self.actor().settled.sort_by_key(|t| t.id);
+            if let Some(failure) = failure {
+                self.fail_block(parent, frame.scope, failure);
+            }
             self.close(parent);
             self.unwound();
             return;
@@ -1076,6 +1361,13 @@ impl Turn<'_> {
         if frame.cancelled {
             self.unwound();
             return;
+        }
+        if self.model.causes {
+            self.actor().cause = match &outcome {
+                Outcome::Thrown(values) => values.last().copied().unwrap_or(0),
+                Outcome::Panicked(why) => *why,
+                _ => 0,
+            };
         }
         match (outcome, frame.role) {
             (Outcome::Value(_), role) => {
@@ -1101,6 +1393,45 @@ impl Turn<'_> {
         }
     }
 
+    /// A task has failed. If its scope is a block, the other tasks are cancelled
+    /// and the code inside the block stops at its wait, or at its next one.
+    fn fail_block(&mut self, parent: u32, scope: u32, failure: Outcome) {
+        let mut frames = self.actor().frames.iter_mut();
+        let Some(frame) = frames.find(|f| f.id == parent && f.closing.is_none()) else {
+            return;
+        };
+        let block = frame.open.iter_mut().find(|b| b.scope == scope);
+        let Some(block) = block.filter(|b| b.failed.is_none() && !b.cancelling) else {
+            return;
+        };
+        block.failed = Some(failure);
+        if frame.due(frame.stops).is_some() {
+            self.cut(parent, false);
+        }
+        self.cancel_tasks(parent, Some(scope));
+    }
+    /// The wait of this frame ends by the failure of a block, unless it is over. A
+    /// wait for an own task is decided at once, one for others when its turn comes.
+    fn cut(&mut self, id: u32, fresh: bool) {
+        let frames = &self.next.actors[self.id].frames;
+        let Some(at) = frames.iter().position(|f| f.id == id) else {
+            return;
+        };
+        let frame = &frames[at];
+        let own = match frame.wait {
+            Wait::Join(_) | Wait::Tasks(_) => !self.of().at_once,
+            _ => false,
+        };
+        let over = match frame.wait {
+            Wait::Nothing => false,
+            _ => self.model.over(&self.next, self.id, frame),
+        };
+        let lost = self.next.actors[self.id].cancelled(frame.wait);
+        if (own || fresh) && (!over || (fresh && lost)) {
+            self.next.actors[self.id].frames[at].cut = true;
+        }
+    }
+
     /// A frame that has returned ends once its last task has.
     fn close(&mut self, id: u32) {
         if self.has_tasks(id) {
@@ -1117,6 +1448,14 @@ impl Turn<'_> {
         }
     }
 
+    /// The running frame cancels tasks of its own. It stays the running one, so that
+    /// an actor that waits for its last frame does not restart when they leave.
+    fn cancel_own(&mut self, frame: Frame, scope: u32) -> Option<Frame> {
+        let id = frame.id;
+        self.actor().running = Some(frame);
+        self.cancel_tasks(id, Some(scope));
+        self.actor().running.take()
+    }
     fn cancel_tasks(&mut self, parent: u32, scope: Option<u32>) {
         let tasks = self.actor().frames.iter();
         let tasks: Vec<u32> = (tasks
@@ -1140,7 +1479,7 @@ impl Turn<'_> {
             }
             return;
         }
-        if frame.interrupt != Interrupt::Keep {
+        if frame.interruptible() {
             self.interrupt(id);
         }
     }
@@ -1157,6 +1496,11 @@ impl Turn<'_> {
             frame.wait = Wait::Nothing;
             frame.interrupt = Interrupt::Keep;
             frame.handler = None;
+            (frame.stops, frame.cut) = (None, false);
+            frame.unwinding = Some(Unwinding {
+                block: None,
+                depth: 0,
+            });
         } else {
             let frame = frames.remove(at);
             self.leave(frame, Outcome::Cancelled);
@@ -1220,10 +1564,14 @@ impl Turn<'_> {
     }
     /// The mail that is left is lost.
     fn end_failed(&mut self) {
+        let model = self.model;
         let actor = self.actor();
         actor.sealed = true;
         actor.inbox.clear();
         actor.settled.clear();
+        if model.causes {
+            actor.ending = 1 + actor.ready as i64;
+        }
         self.ended();
     }
     /// The actors that it started are told to stop. A restart is no end.

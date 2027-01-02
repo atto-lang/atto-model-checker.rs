@@ -115,7 +115,7 @@ A message of several values is `receive a b`. `starting again a b` ... `end` bef
 | `if`, `else`, `end`, `label L`, `goto L` | Branches and loops |
 | `await` | Other receives may run here. `await ready A`, `await done A`, `await task X` and `await tasks SCOPE` wait for something, `await drain` until no other actor has anything left to do |
 | `await ... else L`, `await ... kept` | Where a cancelled receive or task goes on with its cleanup, and a wait in that cleanup |
-| `fail`, `may-fail`, `throw VALUE, VALUE` | A panic runs no cleanup. An error does |
+| `fail VALUE`, `may-fail`, `throw VALUE, VALUE` | A panic runs no cleanup. An error does |
 | `quit` | The end of a cleanup after a cancellation |
 | `handler L X` | An error of the arithmetic goes to L. X is 1 for an overflow, 2 for a division by zero |
 | `print "text", VALUE, bool VALUE, text VALUE` | |
@@ -130,12 +130,26 @@ A message of several values is `receive a b`. `starting again a b` ... `end` bef
 all locals. `give VALUES` or `throw VALUES` ends it. `take X a b else L c d` gets the result
 after `await task X`, or the error; for a cancelled task `c` is 2. `cancel X` and
 `cancel-tasks SCOPE` cancel, and `hear SCOPE else L c d` gets an error that nobody took.
-`hand X SCOPE` moves a task to another scope.
+`hand X SCOPE` moves a task to another scope, and `keep X SCOPE` also lets its result
+outlive that scope.
+
+**Blocks.** `open SCOPE DEPTH` begins a `task scope`. DEPTH is the number of cleanups that
+are running there, one inside the other. The first task that fails cancels the others and
+stops the code of the block. That happens only where the code names an edge for it,
+`await stops DEPTH L task X` or `task X SCOPE stops DEPTH L`, and never in a cleanup that
+the block is not in. A result that was there before comes first. `close SCOPE LAST CANCEL` is the
+end of its code: tasks of the scopes up to LAST are its own now, and are cancelled if
+CANCEL is not 0. After `await tasks SCOPE`, `hear SCOPE else L c d` ends the block and gets
+the error of the first failed task, unless the code had failed by itself. `forget SCOPE`
+ends the block without that.
 
 **Actors that are started.** With `actor NAME serial started` there is none at first.
 `spawn X NAME VALUE, VALUE` starts one and X is its number. `NAME@X` is that actor, for
 example in `send NAME@X 1`. `actor NAME serial program` is the code of `main`: it
-sends at once, and its failure ends the search as unfinished. When an actor ends, also
+sends at once, and its failure ends the search as unfinished. `await ready A told X T`, and
+the same with `done`, sets X to 1 if A failed in its first start, to 2 if it failed for good later,
+and to 0 otherwise. T is then the text of the error: the name of the actor, and the last
+value that it had thrown, or the value of its `fail`. When an actor ends, also
 after a failure, the actors it started are told to stop. A restart keeps them.
 
 | Setting | Meaning |
@@ -157,8 +171,8 @@ both; a send touches its target.
 The rules are those proved about in `formal/verification/lean/actors` in atto-spec.
 A result covers only the starting mail given. A refused send continues with the
 next instruction. Tasks, cleanup, start hooks and restarts are not in that proof: tests
-compare them with compiled programs. How long something takes, `task scope` and copies
-versus moves are not modelled.
+compare them with compiled programs. How long something takes, and copies versus moves are
+not modelled.
 
 ### From a program
 
