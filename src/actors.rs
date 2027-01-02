@@ -3,28 +3,148 @@
 //! The rules match `formal/verification/lean/actors/AttoActors/Machine.lean` in
 //! atto-spec, with one addition: mailboxes have a size here, so
 //! a send is admitted or refused by what is really queued and reserved.
-use std::collections::{BTreeMap, HashMap};
+//! Tasks, cleanup, start hooks and the limit of restarts are not in that proof.
+//! They follow the runtime of the compiled programs.
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
+
+mod read;
+mod run;
+use read::parse;
+use run::{eval, Label, Mail, Reads, State};
 
 const DEFAULT_STATES: usize = 200_000;
 const MAX_STATES: usize = 2_000_000;
-const MAX_INTERNAL: usize = 10_000;
+
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    Local(usize),
+    /// The actor and its list.
+    State(usize, usize),
+}
 
 #[derive(Clone, Debug)]
 enum Expr {
     Number(i64),
     State(usize, usize),
     Local(usize),
+    Size(Place),
+    At(Place, Box<Expr>),
     Binary(&'static str, Box<Expr>, Box<Expr>),
 }
+
+/// A piece of a printed text.
+#[derive(Clone, Debug)]
+enum Part {
+    Text(String),
+    Number(Expr),
+    Bool(Expr),
+    /// One of the numbered texts of the model.
+    Word(Expr),
+}
+
+/// The only actor of its kind, or the one with this number. Without a kind any
+/// actor will do.
+#[derive(Clone, Debug)]
+struct Target {
+    def: Option<usize>,
+    number: Option<Expr>,
+}
+
+#[derive(Clone, Debug)]
+enum Change {
+    New(Vec<Expr>),
+    Copy(Place),
+    Push(Expr),
+    Put(Expr, Expr),
+    Pop(usize),
+}
+
+#[derive(Clone, Debug)]
+enum Waits {
+    Nothing,
+    /// Until the actor has started.
+    Ready(Target),
+    /// Until the actor has ended.
+    Done(Target),
+    /// Until no other actor has anything left to do.
+    Drain,
+    /// Until the task in this local has ended.
+    Join(usize),
+    /// Until the tasks of this scope have ended.
+    Tasks(u32),
+}
+
+/// What a cancellation does to an await.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Interrupt {
+    /// Ends the receive or task there.
+    Drop,
+    /// Goes on with the cleanup at this place.
+    Goto(usize),
+    /// Nothing: this is a cleanup already.
+    Keep,
+}
+
+#[derive(Clone, Debug)]
+struct Await {
+    waits: Waits,
+    interrupt: Interrupt,
+    stops: Stops,
+    /// Gets how the actor failed for good: 1 in its first start, 2 later, or else
+    /// 0. The second local gets the text of the error that says so.
+    told: Option<(usize, usize)>,
+}
+
+/// Where the code goes when a task of an open block has failed, and how many
+/// cleanups are running there, one inside the other.
+type Stops = Option<(u32, usize)>;
+
+/// Where a failure goes, and the locals that get its values.
+type Other = Option<(usize, Vec<usize>)>;
 
 #[derive(Clone, Debug)]
 enum Op {
     Let(usize, Expr),
     Set(usize, Expr),
-    Send(usize, Expr),
-    Await,
-    Fail,
+    List(Place, Change),
+    /// The local gets why it was refused: 1 full, 2 stopping, 3 ended, or else 0.
+    Send(Target, Vec<Expr>, Option<usize>),
+    Print(Vec<Part>),
+    /// Puts a text together and keeps its number.
+    Join(usize, Vec<Part>),
+    Spawn(usize, usize, Vec<Expr>),
+    /// Starts the code there as a task of a scope.
+    Fork(usize, usize, u32, Stops),
+    /// Opens a block: a failed task in this scope stops the code inside it.
+    Open(u32, u32),
+    /// Its code is over. If the value is not 0, its tasks are cancelled. Scopes
+    /// up to the last number were inside it, and their tasks belong to it now.
+    Close(u32, Expr, u32),
+    /// The block ends, whatever its tasks did.
+    Forget(u32),
+    /// The task is stored: it goes to this scope, and its result outlives it.
+    Keep(usize, u32),
+    /// Takes no more mail. What was accepted is still handled.
+    Stop(Target),
+    /// Stops the newest actor that has not ended. The local gets its number, or -1.
+    SealNewest(usize),
+    Await(Await),
+    /// The result of a task that has ended.
+    Take(usize, Vec<usize>, Other),
+    CancelTasks(u32),
+    CancelTask(usize),
+    /// The task goes to another scope of its receive.
+    Hand(usize, u32),
+    /// A failure in this scope that nobody has taken.
+    Hear(u32, Other),
+    Handler(Option<(usize, usize)>),
+    Give(Vec<Expr>),
+    Throw(Vec<Expr>),
+    /// The end of a cleanup after a cancellation.
+    Quit,
+    /// The text says why, for those who ask for the end of the actor.
+    Fail(Option<Expr>),
     MayFail,
     UnlessJump(Expr, usize),
     Jump(usize),
@@ -34,684 +154,99 @@ struct ActorDef {
     name: String,
     limit: usize,
     mailbox: usize,
+    /// None exist until something starts one.
+    started: bool,
+    /// The main function of a program: its sends take effect at once.
+    at_once: bool,
     vars: Vec<(String, i64)>,
+    lists: Vec<(String, Vec<i64>)>,
+    /// The locals that get the values of a message.
+    values: Vec<usize>,
     locals: Vec<String>,
+    local_lists: Vec<String>,
     code: Vec<Op>,
+    receive: usize,
+    /// Where the code that runs first begins. Its first local is told whether
+    /// this is a restart, the others get what the actor was started with.
+    starting: Option<(usize, Vec<usize>)>,
+    /// Where the code that runs before the actor ends begins.
+    stopping: Option<usize>,
+}
+
+struct Invariant {
+    text: String,
+    expr: Expr,
+    /// It is about every started actor of this kind.
+    each: Option<usize>,
 }
 
 struct Model {
     actors: Vec<ActorDef>,
-    mail: Vec<(usize, i64)>,
-    invariants: Vec<(String, Expr)>,
+    /// The number of the actor of each kind that exists from the start.
+    first: Vec<Option<usize>>,
+    mail: Vec<(usize, Mail)>,
+    texts: BTreeMap<i64, String>,
+    /// The numbers of all texts, also of those that a run has put together.
+    known: std::cell::RefCell<HashMap<String, i64>>,
+    joined: std::cell::RefCell<Vec<String>>,
+    /// Report every text that a finished run can have printed.
+    outputs: bool,
+    invariants: Vec<Invariant>,
     at_commit: bool,
     /// False keeps a serial receive's work private until the receive ends.
     commit_at_await: bool,
     cancel: bool,
+    /// Take a step that no other actor can notice without trying the others.
+    fewer: bool,
+    /// After more failures than this an actor may end for good.
+    restarts: Option<u32>,
+    /// The time for the cleanup before a restart can run out.
+    limited: bool,
+    /// Somebody asks why an actor has failed.
+    causes: bool,
     states: usize,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct Frame {
-    pc: usize,
-    locals: Vec<i64>,
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct Actor {
-    live: Vec<i64>,
-    committed: Vec<i64>,
-    running: Option<Frame>,
-    parked: Vec<(u32, Frame)>,
-    next_ticket: u32,
-    inbox: Vec<i64>,
-    staged: Vec<(usize, i64)>,
-}
-
-type State = Vec<Actor>;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Label {
-    Start(usize),
-    Resume(usize, u32),
-    Cancel(usize, u32),
-    Run(usize, bool),
-}
-
-impl Label {
-    fn actor(self) -> usize {
-        match self {
-            Label::Start(a) | Label::Resume(a, _) | Label::Cancel(a, _) | Label::Run(a, _) => a,
-        }
-    }
-}
-
-// ---- reading a model ----
-
-fn tokens(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let (mut out, mut i) = (Vec::new(), 0);
-    while i < chars.len() {
-        let c = chars[i];
-        if c.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        if c.is_ascii_alphanumeric() || c == '_' {
-            while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '.'))
-            {
-                i += 1;
-            }
-        } else {
-            let two: String = chars[i..chars.len().min(i + 2)].iter().collect();
-            i += if matches!(two.as_str(), "==" | "!=" | "<=" | ">=" | "&&" | "||") {
-                2
-            } else {
-                1
-            };
-        }
-        out.push(chars[start..i].iter().collect());
-    }
-    out
-}
-
-const LEVELS: [&[&str]; 5] = [
-    &["||"],
-    &["&&"],
-    &["==", "!=", "<", "<=", ">", ">="],
-    &["+", "-"],
-    &["*", "%"],
-];
-
-struct Parser<'a> {
-    tokens: Vec<String>,
-    at: usize,
-    resolve: &'a dyn Fn(&str) -> Option<Expr>,
-}
-
-impl Parser<'_> {
-    fn level(&mut self, level: usize) -> Result<Expr, String> {
-        if level == LEVELS.len() {
-            return self.atom();
-        }
-        let mut left = self.level(level + 1)?;
-        while let Some(op) = self
-            .tokens
-            .get(self.at)
-            .and_then(|t| LEVELS[level].iter().find(|o| *o == t))
-        {
-            self.at += 1;
-            left = Expr::Binary(op, Box::new(left), Box::new(self.level(level + 1)?));
-        }
-        Ok(left)
-    }
-    fn atom(&mut self) -> Result<Expr, String> {
-        let token = self
-            .tokens
-            .get(self.at)
-            .cloned()
-            .ok_or("expression ends early")?;
-        self.at += 1;
-        if token == "(" {
-            let inner = self.level(0)?;
-            if self.tokens.get(self.at).map(String::as_str) != Some(")") {
-                return Err("missing )".into());
-            }
-            self.at += 1;
-            return Ok(inner);
-        }
-        if token == "-" {
-            return Ok(Expr::Binary(
-                "-",
-                Box::new(Expr::Number(0)),
-                Box::new(self.atom()?),
-            ));
-        }
-        if token.starts_with(|c: char| c.is_ascii_digit()) {
-            return token
-                .parse()
-                .map(Expr::Number)
-                .map_err(|_| format!("bad number {token}"));
-        }
-        (self.resolve)(&token).ok_or(format!("unknown name {token}"))
-    }
-}
-
-fn expression(text: &str, resolve: &dyn Fn(&str) -> Option<Expr>) -> Result<Expr, String> {
-    let mut parser = Parser {
-        tokens: tokens(text),
-        at: 0,
-        resolve,
-    };
-    let expr = parser.level(0)?;
-    match parser.tokens.get(parser.at) {
-        None => Ok(expr),
-        Some(extra) => Err(format!("unexpected {extra}")),
-    }
-}
-
-fn split(line: &str) -> (&str, &str) {
-    let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-    (word, rest.trim())
-}
-
-fn name(text: &str) -> Result<String, String> {
-    let ok = text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    ok.then(|| text.to_string())
-        .ok_or(format!("bad name {text:?}"))
-}
-
-fn parse(input: &str) -> Result<Model, String> {
-    let lines: Vec<(usize, &str)> = input
-        .lines()
-        .enumerate()
-        .map(|(i, l)| (i + 1, l.split('#').next().unwrap_or("").trim()))
-        .filter(|(_, l)| !l.is_empty())
-        .collect();
-    if lines.first().map(|l| l.1) != Some("actors 1") {
-        return Err("the first line must be: actors 1".into());
-    }
-    let fail = |line: usize, text: String| format!("line {line}: {text}");
-    // Names first, so a send can name an actor declared later.
-    let mut ids = BTreeMap::new();
-    for (line, text) in &lines {
-        if let ("actor", rest) = split(text) {
-            let id = name(split(rest).0).map_err(|e| fail(*line, e))?;
-            let next = ids.len();
-            if ids.insert(id.clone(), next).is_some() {
-                return Err(fail(*line, format!("actor {id} is declared twice")));
-            }
-        }
-    }
-    let mut model = Model {
-        actors: Vec::new(),
-        mail: Vec::new(),
-        invariants: Vec::new(),
-        at_commit: true,
-        commit_at_await: true,
-        cancel: false,
-        states: DEFAULT_STATES,
-    };
-    let mut pending = Vec::new();
-    // Open `if` blocks: the jump to patch.
-    let mut open: Vec<usize> = Vec::new();
-    let mut receiving = false;
-    for &(line, text) in &lines[1..] {
-        let (word, rest) = split(text);
-        let result = (|| -> Result<(), String> {
-            if receiving {
-                let id = model.actors.len() - 1;
-                let actor = &mut model.actors[id];
-                let vars = actor.vars.clone();
-                let locals = actor.locals.clone();
-                let resolve = |n: &str| {
-                    locals
-                        .iter()
-                        .position(|l| l == n)
-                        .map(Expr::Local)
-                        .or_else(|| {
-                            vars.iter()
-                                .position(|(v, _)| v == n)
-                                .map(|v| Expr::State(id, v))
-                        })
-                };
-                let op = match word {
-                    "let" => {
-                        let (target, value) = split(rest);
-                        let value = expression(value, &resolve)?;
-                        let target = name(target)?;
-                        if vars.iter().any(|(v, _)| *v == target) {
-                            return Err(format!("{target} is a state variable; use set"));
-                        }
-                        let slot = locals.iter().position(|l| *l == target).unwrap_or_else(|| {
-                            actor.locals.push(target);
-                            locals.len()
-                        });
-                        Op::Let(slot, value)
-                    }
-                    "set" => {
-                        let (target, value) = split(rest);
-                        let slot = vars
-                            .iter()
-                            .position(|(v, _)| v == target)
-                            .ok_or(format!("{target} is not a state variable"))?;
-                        Op::Set(slot, expression(value, &resolve)?)
-                    }
-                    "send" => {
-                        let (target, value) = split(rest);
-                        let target = *ids.get(target).ok_or(format!("unknown actor {target}"))?;
-                        Op::Send(target, expression(value, &resolve)?)
-                    }
-                    "if" => {
-                        open.push(actor.code.len());
-                        Op::UnlessJump(expression(rest, &resolve)?, usize::MAX)
-                    }
-                    "await" | "fail" | "may-fail" | "else" | "end" if !rest.is_empty() => {
-                        return Err(format!("{word} takes nothing after it"));
-                    }
-                    "await" => Op::Await,
-                    "fail" => Op::Fail,
-                    "may-fail" => Op::MayFail,
-                    "else" => {
-                        let at = open.pop().ok_or("else without if")?;
-                        let here = actor.code.len();
-                        let Op::UnlessJump(_, to) = &mut actor.code[at] else {
-                            return Err("second else".into());
-                        };
-                        *to = here + 1;
-                        open.push(here);
-                        Op::Jump(usize::MAX)
-                    }
-                    "end" => {
-                        let here = actor.code.len();
-                        match open.pop() {
-                            Some(at) => match &mut actor.code[at] {
-                                Op::UnlessJump(_, to) | Op::Jump(to) => *to = here,
-                                _ => unreachable!(),
-                            },
-                            None => receiving = false,
-                        }
-                        return Ok(());
-                    }
-                    _ => return Err(format!("unknown instruction {word}")),
-                };
-                actor.code.push(op);
-                return Ok(());
-            }
-            match word {
-                "actor" => {
-                    let fields: Vec<&str> = rest.split_whitespace().collect();
-                    let (limit, mailbox) = match fields.as_slice() {
-                        [_, "serial"] => (1, 512),
-                        [_, "concurrent"] => (64, 512),
-                        [_, "serial", "mailbox", m] => {
-                            (1, m.parse().map_err(|_| "bad mailbox size")?)
-                        }
-                        [_, "concurrent", "mailbox", m] => {
-                            (64, m.parse().map_err(|_| "bad mailbox size")?)
-                        }
-                        _ => {
-                            return Err("expected: actor NAME serial|concurrent [mailbox N]".into())
-                        }
-                    };
-                    if mailbox == 0 {
-                        return Err("bad mailbox size".into());
-                    }
-                    model.actors.push(ActorDef {
-                        name: fields[0].into(),
-                        limit,
-                        mailbox,
-                        vars: vec![],
-                        locals: vec![],
-                        code: vec![],
-                    });
-                }
-                "var" => {
-                    let (var, value) = split(rest);
-                    let var = name(var)?;
-                    let value = value.parse().map_err(|_| "expected: var NAME NUMBER")?;
-                    let actor = model.actors.last_mut().ok_or("var outside an actor")?;
-                    if !actor.locals.is_empty() {
-                        return Err("var after receive".into());
-                    }
-                    if actor.vars.iter().any(|(v, _)| *v == var) {
-                        return Err(format!("{var} is declared twice"));
-                    }
-                    actor.vars.push((var, value));
-                }
-                "receive" => {
-                    let payload = name(rest)?;
-                    let actor = model.actors.last_mut().ok_or("receive outside an actor")?;
-                    if !actor.locals.is_empty() {
-                        return Err("an actor has one receive".into());
-                    }
-                    if actor.vars.iter().any(|(v, _)| *v == payload) {
-                        return Err(format!("{payload} is already a state variable"));
-                    }
-                    actor.locals.push(payload);
-                    receiving = true;
-                }
-                "mail" => {
-                    let (target, value) = split(rest);
-                    let target = *ids.get(target).ok_or(format!("unknown actor {target}"))?;
-                    model.mail.push((
-                        target,
-                        value.parse().map_err(|_| "expected: mail ACTOR NUMBER")?,
-                    ));
-                }
-                "invariant" => pending.push((line, rest.to_string())),
-                "publish" => {
-                    model.at_commit = match rest {
-                        "at-commit" => true,
-                        "immediate" => false,
-                        _ => return Err("expected: publish at-commit|immediate".into()),
-                    }
-                }
-                "commit" => {
-                    model.commit_at_await = match rest {
-                        "at-await" => true,
-                        "at-end" => false,
-                        _ => return Err("expected: commit at-await|at-end".into()),
-                    }
-                }
-                "cancel" if rest == "any" => model.cancel = true,
-                "states" => {
-                    model.states = rest
-                        .parse()
-                        .ok()
-                        .filter(|n| (1..=MAX_STATES).contains(n))
-                        .ok_or(format!("states must be 1 to {MAX_STATES}"))?;
-                }
-                _ => return Err(format!("unknown record {word}")),
-            }
-            Ok(())
-        })();
-        result.map_err(|e| fail(line, e))?;
-    }
-    if receiving {
-        return Err("the last receive has no end".into());
-    }
-    if let Some(actor) = model.actors.iter().find(|a| a.locals.is_empty()) {
-        return Err(format!("actor {} has no receive", actor.name));
-    }
-    if !model.commit_at_await && model.actors.iter().any(|a| a.limit != 1) {
-        return Err(
-            "commit at-end needs every actor to be serial: overlapping receives share one state"
-                .into(),
-        );
-    }
-    if pending.is_empty() {
-        return Err("nothing to check: add an invariant".into());
-    }
-    for (line, text) in pending {
-        let resolve = |n: &str| {
-            let (actor, var) = n.split_once('.')?;
-            let actor = *ids.get(actor)?;
-            let var = model.actors[actor]
-                .vars
-                .iter()
-                .position(|(v, _)| v == var)?;
-            Some(Expr::State(actor, var))
-        };
-        let expr = expression(&text, &resolve).map_err(|e| fail(line, e))?;
-        model.invariants.push((text, expr));
-    }
-    for (id, actor) in model.actors.iter().enumerate() {
-        if model.mail.iter().filter(|(t, _)| *t == id).count() > actor.mailbox {
-            return Err(format!(
-                "more starting mail than the mailbox of {} holds",
-                actor.name
-            ));
-        }
-    }
-    Ok(model)
-}
-
-// ---- running it ----
-
-/// `None` is an arithmetic failure. In guest code that fails the turn.
-fn eval(expr: &Expr, state: &dyn Fn(usize, usize) -> i64, locals: &[i64]) -> Option<i64> {
-    Some(match expr {
-        Expr::Number(n) => *n,
-        Expr::State(actor, var) => state(*actor, *var),
-        Expr::Local(slot) => locals[*slot],
-        Expr::Binary(op, a, b) => {
-            let (a, b) = (eval(a, state, locals)?, eval(b, state, locals)?);
-            match *op {
-                "+" => a.checked_add(b)?,
-                "-" => a.checked_sub(b)?,
-                "*" => a.checked_mul(b)?,
-                "%" => a.checked_rem(b)?,
-                "==" => (a == b) as i64,
-                "!=" => (a != b) as i64,
-                "<" => (a < b) as i64,
-                "<=" => (a <= b) as i64,
-                ">" => (a > b) as i64,
-                ">=" => (a >= b) as i64,
-                "&&" => (a != 0 && b != 0) as i64,
-                _ => (a != 0 || b != 0) as i64,
-            }
-        }
-    })
-}
-
-enum Next {
-    Write(usize, i64),
-    Send(usize, i64),
-    Await,
-    MayFail,
-    Fail,
-    Done,
-}
-
-/// Follows lets and jumps to the next thing that has an effect.
-fn advance(code: &[Op], frame: &mut Frame, live: &[i64]) -> Next {
-    let mut budget = MAX_INTERNAL;
-    loop {
-        budget -= 1;
-        if budget == 0 {
-            return Next::Fail;
-        }
-        let Some(op) = code.get(frame.pc) else {
-            return Next::Done;
-        };
-        frame.pc += 1;
-        let value = |e: &Expr| eval(e, &|_, v| live[v], &frame.locals);
-        match op {
-            Op::Let(slot, e) => match value(e) {
-                Some(v) => frame.locals[*slot] = v,
-                None => return Next::Fail,
-            },
-            Op::UnlessJump(e, to) => match value(e) {
-                Some(0) => frame.pc = *to,
-                Some(_) => {}
-                None => return Next::Fail,
-            },
-            Op::Jump(to) => frame.pc = *to,
-            Op::Set(var, e) => return value(e).map_or(Next::Fail, |v| Next::Write(*var, v)),
-            Op::Send(target, e) => return value(e).map_or(Next::Fail, |v| Next::Send(*target, v)),
-            Op::Await => return Next::Await,
-            Op::Fail => return Next::Fail,
-            Op::MayFail => return Next::MayFail,
-        }
-    }
-}
-
 impl Model {
-    fn initial(&self) -> State {
-        self.actors
-            .iter()
-            .enumerate()
-            .map(|(id, def)| {
-                let vars: Vec<i64> = def.vars.iter().map(|v| v.1).collect();
-                Actor {
-                    live: vars.clone(),
-                    committed: vars,
-                    running: None,
-                    parked: vec![],
-                    next_ticket: 0,
-                    inbox: self
-                        .mail
-                        .iter()
-                        .filter(|(t, _)| *t == id)
-                        .map(|m| m.1)
-                        .collect(),
-                    staged: vec![],
-                }
-            })
-            .collect()
-    }
-
-    /// Queued mail plus room promised to turns that have not committed.
-    fn occupied(&self, state: &State, target: usize) -> usize {
-        state[target].inbox.len()
-            + state
-                .iter()
-                .flat_map(|a| &a.staged)
-                .filter(|(t, _)| *t == target)
-                .count()
-    }
-
-    fn labels(&self, state: &State) -> Vec<Label> {
-        let mut out = Vec::new();
-        for (id, actor) in state.iter().enumerate() {
-            if let Some(frame) = &actor.running {
-                out.push(Label::Run(id, false));
-                let next = advance(&self.actors[id].code, &mut frame.clone(), &actor.live);
-                if matches!(next, Next::MayFail) {
-                    out.push(Label::Run(id, true));
-                }
-            } else {
-                if !actor.inbox.is_empty() && actor.parked.len() < self.actors[id].limit {
-                    out.push(Label::Start(id));
-                }
-                out.extend(actor.parked.iter().map(|p| Label::Resume(id, p.0)));
-            }
-            if self.cancel {
-                out.extend(actor.parked.iter().map(|p| Label::Cancel(id, p.0)));
-            }
-        }
-        out
-    }
-
-    /// The next state, and the actors this step reads or changes.
-    fn step(&self, state: &State, label: Label) -> Option<(State, Vec<usize>)> {
-        let id = label.actor();
-        let mut next = state.clone();
-        let mut touched = vec![id];
-        let actor = &mut next[id];
-        match label {
-            Label::Start(_) => {
-                if actor.running.is_some()
-                    || actor.inbox.is_empty()
-                    || actor.parked.len() >= self.actors[id].limit
-                {
-                    return None;
-                }
-                let mut locals = vec![0; self.actors[id].locals.len()];
-                locals[0] = actor.inbox.remove(0);
-                actor.running = Some(Frame { pc: 0, locals });
-            }
-            Label::Resume(_, ticket) => {
-                let at = actor.parked.iter().position(|p| p.0 == ticket)?;
-                if actor.running.is_some() {
-                    return None;
-                }
-                actor.running = Some(actor.parked.remove(at).1);
-            }
-            Label::Cancel(_, ticket) => {
-                let at = actor.parked.iter().position(|p| p.0 == ticket)?;
-                actor.parked.remove(at);
-                if !self.commit_at_await {
-                    touched.extend(actor.staged.iter().map(|s| s.0));
-                    actor.live = actor.committed.clone();
-                    actor.staged.clear();
-                }
-            }
-            Label::Run(_, fails) => {
-                let mut frame = actor.running.take()?;
-                let effect = advance(&self.actors[id].code, &mut frame, &actor.live);
-                let mut commit = false;
-                match effect {
-                    Next::Write(var, value) => {
-                        actor.live[var] = value;
-                        actor.running = Some(frame);
-                    }
-                    Next::MayFail if !fails => actor.running = Some(frame),
-                    Next::Send(target, value) => {
-                        actor.running = Some(frame);
-                        touched.push(target);
-                        if self.occupied(&next, target) < self.actors[target].mailbox {
-                            if self.at_commit {
-                                next[id].staged.push((target, value));
-                            } else {
-                                next[target].inbox.push(value);
-                            }
-                        }
-                    }
-                    Next::Await => {
-                        actor.parked.push((actor.next_ticket, frame));
-                        actor.next_ticket += 1;
-                        commit = self.commit_at_await;
-                    }
-                    Next::Done => commit = true,
-                    Next::Fail | Next::MayFail => {
-                        // Giving reserved room back affects those targets too.
-                        touched.extend(actor.staged.iter().map(|s| s.0));
-                        actor.live = actor.committed.clone();
-                        actor.parked.clear();
-                        actor.staged.clear();
-                    }
-                }
-                if commit {
-                    let actor = &mut next[id];
-                    actor.committed = actor.live.clone();
-                    for (target, value) in std::mem::take(&mut actor.staged) {
-                        touched.push(target);
-                        next[target].inbox.push(value);
-                    }
-                }
-            }
-        }
-        Some((next, touched))
-    }
-
     fn broken(&self, state: &State) -> Result<Option<String>, String> {
-        for (text, expr) in &self.invariants {
-            match eval(expr, &|a, v| state[a].committed[v], &[]) {
-                Some(0) => return Ok(Some(text.clone())),
-                Some(_) => {}
-                None => return Err(format!("invariant {text}: arithmetic failure")),
+        for invariant in &self.invariants {
+            let each = state.actors.iter().enumerate();
+            // Its state means nothing before its start hook has set it.
+            let each = each.filter(|(_, a)| Some(a.def) == invariant.each && a.ready);
+            let mut each: Vec<Option<usize>> = each.map(|(at, _)| Some(at)).collect();
+            if invariant.each.is_none() {
+                each.push(None);
+            }
+            for one in each {
+                let actor = |def: usize| {
+                    let at = self.first[def].or(one).expect("an actor to look at");
+                    &state.actors[at].committed
+                };
+                let reads = Reads {
+                    state: &|def, var| actor(def).vars[var],
+                    locals: &[],
+                    lists: &|place| match place {
+                        Place::State(def, at) => &actor(def).lists[at],
+                        Place::Local(_) => unreachable!("an invariant has no locals"),
+                    },
+                };
+                match eval(&invariant.expr, &reads) {
+                    Ok(0) => return Ok(Some(invariant.text.clone())),
+                    Ok(_) => {}
+                    Err(_) => {
+                        return Err(format!("invariant {}: arithmetic failure", invariant.text));
+                    }
+                }
             }
         }
-        for (id, def) in self.actors.iter().enumerate() {
-            if self.occupied(state, id) > def.mailbox {
-                return Ok(Some(format!(
-                    "mailbox of {} holds at most {}",
-                    def.name, def.mailbox
-                )));
+        for id in 0..state.actors.len() {
+            let mailbox = self.actors[state.actors[id].def].mailbox;
+            if self.occupied(state, id) > mailbox {
+                let name = self.name(state, id);
+                return Ok(Some(format!("mailbox of {name} holds at most {mailbox}")));
             }
         }
         Ok(None)
-    }
-
-    fn describe(&self, state: &State, label: Label) -> String {
-        let who = &self.actors[label.actor()].name;
-        let actor = &state[label.actor()];
-        match label {
-            Label::Start(_) => format!("{who} starts message {}", actor.inbox[0]),
-            Label::Resume(_, t) => format!("{who} resumes receive #{t}"),
-            Label::Cancel(_, t) => format!("{who} loses receive #{t} to cancellation"),
-            Label::Run(id, fails) => {
-                let mut frame = actor.running.clone().expect("a run label has a frame");
-                match advance(&self.actors[id].code, &mut frame, &actor.live) {
-                    Next::Write(var, v) => {
-                        format!("{who} sets {} = {v}", self.actors[id].vars[var].0)
-                    }
-                    Next::Send(t, v) => {
-                        let refused = self.occupied(state, t) >= self.actors[t].mailbox;
-                        format!(
-                            "{who} sends {v} to {}{}",
-                            self.actors[t].name,
-                            if refused { " (refused: full)" } else { "" }
-                        )
-                    }
-                    Next::Await => {
-                        let commits = if self.commit_at_await {
-                            " (state and mail commit)"
-                        } else {
-                            ""
-                        };
-                        format!("{who} awaits as receive #{}{commits}", actor.next_ticket)
-                    }
-                    Next::MayFail if !fails => format!("{who} does not fail"),
-                    Next::MayFail | Next::Fail => format!("{who} fails (state goes back)"),
-                    Next::Done => format!("{who} finishes (state and mail commit)"),
-                }
-            }
-        }
     }
 }
 
@@ -723,11 +258,24 @@ type Visited = (Rc<State>, Option<(usize, Label)>);
 /// With `check_swaps`, every pair of steps the independence rule calls
 /// swappable is run in both orders and must meet in the same state.
 pub fn check(input: &str, check_swaps: bool) -> Result<(String, bool), String> {
-    let model = parse(input)?;
+    explore(&parse(input)?, check_swaps, None)
+}
+
+/// Whether a finished run of the model can print exactly this.
+pub fn check_printed(input: &str, printed: &str) -> Result<(String, bool), String> {
+    explore(&parse(input)?, false, Some(printed))
+}
+
+fn explore(
+    model: &Model,
+    check_swaps: bool,
+    printed: Option<&str>,
+) -> Result<(String, bool), String> {
     let first = Rc::new(model.initial());
     let mut seen: HashMap<Rc<State>, usize> = HashMap::from([(first.clone(), 0)]);
     let mut order: Vec<Visited> = vec![(first, None)];
     let (mut at, mut swaps, mut dependent) = (0, 0u64, 0u64);
+    let mut outputs = BTreeSet::new();
     while at < order.len() {
         let state = order[at].0.clone();
         if let Some(broken) = model.broken(&state)? {
@@ -747,12 +295,24 @@ pub fn check(input: &str, check_swaps: bool) -> Result<(String, bool), String> {
             }
             return Ok((text, true));
         }
-        let labels = model.labels(&state);
+        // One step is enough if no other actor can notice it, unless it goes back
+        // to a known state: a circle of such steps would hide all the others.
+        let private = (model.fewer && !check_swaps).then(|| model.private(&state));
+        let private = private.flatten().filter(|label| {
+            let next = model.step(&state, *label);
+            next.is_some_and(|(next, _)| !seen.contains_key(&next))
+        });
+        let labels = private.map_or_else(|| model.labels(&state), |label| vec![label]);
+        if labels.is_empty() {
+            let stuck = model.stuck(&state);
+            outputs.insert((state.printed.clone(), stuck));
+        }
         let mut results = Vec::with_capacity(labels.len());
         for &label in &labels {
-            let (next, touched) = model
-                .step(&state, label)
-                .ok_or("internal error: an offered step was refused")?;
+            let (next, touched) = model.step(&state, label).ok_or_else(|| {
+                let step = model.describe(&state, label);
+                format!("inconclusive: {step}. What follows is not modelled")
+            })?;
             if !seen.contains_key(&next) {
                 if order.len() >= model.states {
                     return Err(format!(
@@ -785,12 +345,33 @@ pub fn check(input: &str, check_swaps: bool) -> Result<(String, bool), String> {
         }
         at += 1;
     }
+    if let Some(printed) = printed {
+        let possible = outputs.contains(&(printed.to_string(), false));
+        let text = match possible {
+            true => format!("POSSIBLE: one of {} outputs\n", outputs.len()),
+            false => format!("NOT POSSIBLE: no schedule of this model prints {printed:?}\n"),
+        };
+        return Ok((text, !possible));
+    }
     let mut text = format!(
         "HOLDS in every schedule of this model: {} states\n",
         order.len()
     );
+    if model.outputs {
+        text += &format!("{} different outputs:\n", outputs.len());
+        for (output, stuck) in &outputs {
+            let stuck = if *stuck {
+                " and then waits forever"
+            } else {
+                ""
+            };
+            text += &format!("  {output:?}{stuck}\n");
+        }
+    }
     if check_swaps {
-        text += &format!("{swaps} independent pairs swapped with the same result, {dependent} pairs left ordered\n");
+        text += &format!(
+            "{swaps} independent pairs swapped with the same result, {dependent} pairs left ordered\n"
+        );
     }
     Ok((text, false))
 }
@@ -841,55 +422,115 @@ mod tests {
 
     /// Random small models: every pair called independent must really commute,
     /// and no mailbox may overfill. Both are checked in every reachable state.
-    #[test]
-    fn random_models_respect_independence_and_mailboxes() {
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    /// The search that leaves out steps must find the same outputs.
+    fn random_models(part: u64) {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ (part << 32);
         let mut pick = |n: u64| {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             seed % n
         };
-        let mut swaps = 0;
-        for _ in 0..400 {
-            let mut input = String::from("actors 1\nstates 20000\n");
+        let (mut swaps, mut compared) = (0, 0);
+        for _ in 0..100 {
+            let mut input = String::from("actors 1\nstates 20000\nrestarts 1\ncleanup limit\n");
             input += if pick(4) == 0 {
                 "publish immediate\n"
             } else {
                 "publish at-commit\n"
             };
-            if pick(3) == 0 {
+            let cancel = pick(3) == 0;
+            if cancel {
                 input += "cancel any\n";
             }
+            let rich = pick(2) == 0;
             for a in 0..3 {
                 let kind = if pick(2) == 0 { "serial" } else { "concurrent" };
-                input += &format!(
-                    "actor A{a} {kind} mailbox {}\nvar x 0\nreceive m\n",
-                    1 + pick(2)
-                );
+                input += &format!("actor A{a} {kind} mailbox {}\nvar x 0\n", 1 + pick(2));
+                if rich && pick(3) == 0 {
+                    input += "starting again\nset x x + 1\nend\n";
+                }
+                input += "receive m\n";
+                let task = rich && pick(2) == 0;
+                let block = task && pick(2) == 0;
+                // A failed task of a block sends the code to its end.
+                let (scope, stops) = match block {
+                    true => ("5 stops 0 out", "stops 0 out"),
+                    false => ("", ""),
+                };
+                if block {
+                    input += "open 5 0\nlet k 1\ntask u 5\nif m == 2\nawait\nend\nthrow 3\nend\n";
+                }
+                if task {
+                    let (await_, last) = match pick(3) {
+                        0 => ("await else undo", "label undo\nset x x + 1\nquit"),
+                        1 => ("await", "throw 4"),
+                        _ => ("", "set x x + m"),
+                    };
+                    input += &format!("task t {scope}\n{await_}\n{last}\nend\n");
+                }
                 for _ in 0..1 + pick(4) {
-                    input += &match pick(6) {
-                        0 => "await\n".to_string(),
+                    input += &match pick(if rich { 8 } else { 6 }) {
+                        0 => format!("await {stops}\n"),
                         1 => "set x x + m\n".into(),
                         2 => "may-fail\n".into(),
+                        6 => "if x == 2\nthrow\nend\n".into(),
+                        7 => "print x\n".into(),
                         // Only to a later actor, so every model is finite.
                         _ if a < 2 => format!("send A{} x + m\n", a + 1 + pick(2 - a)),
                         _ => "set x m\n".into(),
                     };
                 }
+                if task && pick(2) == 0 {
+                    input += &format!("await {stops} task t\ntake t\n");
+                }
+                if block {
+                    input += "let k 0\nlabel out\nclose 5 6 k\nawait tasks 5 kept\n";
+                    input += "hear 5 else bad c\ngoto fine\nlabel bad\nprint c\nlabel fine\n";
+                }
                 input += "end\n";
             }
-            input += "mail A0 1\nmail A1 2\ninvariant A0.x == A0.x\n";
-            match check(&input, true) {
+            input += "mail A0 1\nmail A1 2\ninvariant A0.x == A0.x\noutputs\n";
+            let all = match check(&input, true) {
                 Ok((text, broken)) => {
                     assert!(!broken, "{input}\n{text}");
-                    let line = text.lines().nth(1).unwrap();
+                    let line = text.lines().last().unwrap();
                     swaps += line.split(' ').next().unwrap().parse::<u64>().unwrap();
+                    text
                 }
-                Err(error) => assert!(error.starts_with("inconclusive"), "{input}\n{error}"),
+                Err(error) => {
+                    assert!(error.starts_with("inconclusive"), "{input}\n{error}");
+                    continue;
+                }
+            };
+            if !cancel {
+                let fewer = check(&format!("{input}fewer states\n"), false).unwrap().0;
+                let outputs = |text: &str| {
+                    let lines = text.lines().filter(|l| l.starts_with("  "));
+                    lines.map(str::to_string).collect::<Vec<_>>()
+                };
+                assert_eq!(outputs(&fewer), outputs(&all), "{input}");
+                compared += 1;
             }
         }
         assert!(swaps > 10_000, "only {swaps} swaps tested");
+        assert!(compared > 20, "only {compared} models compared");
+    }
+    #[test]
+    fn random_models_1() {
+        random_models(1);
+    }
+    #[test]
+    fn random_models_2() {
+        random_models(2);
+    }
+    #[test]
+    fn random_models_3() {
+        random_models(3);
+    }
+    #[test]
+    fn random_models_4() {
+        random_models(4);
     }
 
     #[test]
@@ -919,6 +560,840 @@ mod tests {
     fn arithmetic_failure_fails_the_turn() {
         let input = "actors 1\nactor A serial\nvar x 1\nreceive m\nset x 5\nset x 9223372036854775807 + m\nend\nmail A 1\ninvariant A.x == 1";
         assert!(!verdict(input).0);
+    }
+
+    const COUNTER: &str = "actors 1
+outputs
+actor Main serial
+receive start
+let i 0
+label again
+if i < 2
+send Counter i, 10
+await
+let i i + 1
+goto again
+end
+end
+actor Counter concurrent
+var sum 0
+receive n by
+let seen sum
+if n == 0
+await
+end
+set sum seen + n + by
+print text n - n + 7, sum, \" \", bool sum > 15, \"\\n\"
+end
+mail Main 0
+text 7 \"sum \\h\"
+";
+
+    #[test]
+    fn lists_every_output() {
+        let (broken, text) = verdict(COUNTER);
+        assert!(!broken);
+        let outputs: Vec<&str> = text.lines().filter(|l| l.starts_with("  ")).collect();
+        assert_eq!(
+            outputs,
+            // Message 0 reads the sum before it waits, so it always writes 10.
+            [
+                r#"  "sum #10 false\nsum #21 true\n""#,
+                r#"  "sum #11 false\nsum #10 false\n""#,
+            ]
+        );
+        assert!(text.contains("2 different outputs"), "{text}");
+    }
+
+    const STOPPING: &str = "actors 1
+outputs
+restarts 3
+actor Main serial
+receive start
+send Worker 1
+await
+send Worker 2
+await
+stop Worker
+send Worker 3
+await
+done Worker
+print \"done\\n\"
+end
+actor Worker serial
+receive n
+print n, \" \"
+await
+end
+stopping
+await
+print \"bye \"
+end
+mail Main 0
+";
+
+    #[test]
+    fn knows_what_a_program_can_have_printed() {
+        for (printed, possible) in [
+            ("sum #11 false\nsum #10 false\n", true),
+            ("sum #11 false\nsum #21 true\n", false),
+            ("sum #11 false\n", false),
+        ] {
+            assert_eq!(!check_printed(COUNTER, printed).unwrap().1, possible);
+        }
+        // A run that never ends has not printed its output yet.
+        let endless = STOPPING.replace("stop Worker\n", "");
+        assert!(check_printed(&endless, "1 2 3 ").unwrap().1);
+    }
+
+    #[test]
+    fn a_stopped_actor_handles_what_it_accepted() {
+        let (_, text) = verdict(STOPPING);
+        assert!(
+            text.contains("1 different outputs:\n  \"1 2 bye done\\n\"\n"),
+            "{text}"
+        );
+        // Without `stop`, `done` waits for something that never happens.
+        let (_, text) = verdict(&STOPPING.replace("stop Worker\n", ""));
+        assert!(
+            text.contains("  \"1 2 3 \" and then waits forever\n"),
+            "{text}"
+        );
+        // `drain` needs no `stop`.
+        let (_, text) = verdict(
+            &STOPPING
+                .replace("stop Worker\n", "")
+                .replace("done Worker", "drain"),
+        );
+        assert!(
+            text.contains("1 different outputs:\n  \"1 2 3 done\\n\"\n"),
+            "{text}"
+        );
+    }
+
+    fn outputs(input: &str) -> Vec<String> {
+        let (_, text) = verdict(input);
+        let lines = text.lines().filter_map(|l| l.strip_prefix("  "));
+        lines.map(str::to_string).collect()
+    }
+
+    #[test]
+    fn an_actor_that_fails_too_often_may_end() {
+        let failing = STOPPING.replace("print n, \" \"", "fail");
+        assert_eq!(outputs(&failing), [r#""bye done\n""#]);
+        // The failures were close together, or so far apart that it goes on.
+        let failing = failing.replace("restarts 3", "restarts 1");
+        assert_eq!(outputs(&failing), [r#""bye done\n""#, r#""done\n""#]);
+        // A stop hook that fails ends the actor too.
+        let failing = STOPPING.replace("print \"bye \"", "fail");
+        assert_eq!(outputs(&failing), [r#""1 2 done\n""#]);
+    }
+
+    #[test]
+    fn a_program_that_fails_is_not_a_pass() {
+        let failing = STOPPING.replace("actor Main serial", "actor Main serial program");
+        assert_eq!(outputs(&failing), outputs(STOPPING));
+        let failing = failing.replace("done Worker", "fail");
+        let error = check(&failing, false).unwrap_err();
+        assert!(error.starts_with("inconclusive: Main fails"), "{error}");
+    }
+
+    const STARTED: &str = "actors 1
+outputs
+restarts 3
+actor Main serial program
+receive start
+new all
+let i 1
+label again
+if i < 3
+spawn one Worker i * 10
+await ready Worker@one
+push all one
+let i i + 1
+goto again
+end
+send Worker@all[1] 1
+send Worker@all[0] 2
+send Worker@all[1] 3
+label left
+await drain
+stop-newest last
+if last >= 0
+await done @last
+goto left
+end
+end
+actor Worker serial started
+var base 0
+list seen
+starting again from
+print \"up\", from, \" \"
+set base from
+end
+receive n
+if n == 3
+may-fail
+end
+push seen base + n
+print seen.size, \":\", seen[seen.size - 1], \" \"
+end
+stopping
+print \"down\", base, \" \"
+end
+mail Main 0
+invariant Worker.base == 0 || Worker.base == 10 || Worker.base == 20
+";
+
+    #[test]
+    fn actors_can_be_started_on_the_way() {
+        let all = outputs(STARTED);
+        // The actor of message 3 starts again if it fails, and keeps its list.
+        for (printed, possible) in [
+            ("up10 up20 1:21 1:12 2:23 down20 down10 ", true),
+            ("up10 up20 1:12 1:21 2:23 down20 down10 ", true),
+            ("up10 up20 1:21 up20 1:12 down20 down10 ", true),
+            ("up10 up20 1:21 1:12 2:23 down10 down20 ", false),
+            ("up10 up20 1:21 1:12 1:23 down20 down10 ", false),
+        ] {
+            assert_eq!(all.contains(&format!("{printed:?}")), possible, "{printed}");
+        }
+        let (broken, text) = verdict(&STARTED.replace(" || Worker.base == 20", ""));
+        assert!(broken && text.contains("Worker#2"), "{text}");
+        let beyond = STARTED.replace("all[1] 3", "all[2] 3");
+        assert!(check(&beyond, false).unwrap_err().contains("Main fails"));
+    }
+
+    /// One actor, whose receive is `code`, gets the messages 1 and 2.
+    fn alone(kind: &str, code: &str) -> Vec<String> {
+        let input = format!(
+            "actors 1\noutputs\nrestarts 3\nactor A {kind}\nvar x 0\nreceive m\n{code}\nend\nmail A 1\nmail A 2"
+        );
+        let all = outputs(&input);
+        // Leaving out steps that nobody notices must not leave out an output.
+        let fewer = check(&format!("{input}\nfewer states"), false).unwrap().0;
+        let fewer: Vec<&str> = fewer.lines().filter_map(|l| l.strip_prefix("  ")).collect();
+        assert_eq!(fewer, all, "{input}");
+        all
+    }
+
+    #[test]
+    fn tasks_are_frames_of_their_actor() {
+        // Two tasks of one receive are in either order, and never in between.
+        let two = "task a
+print \"a\"
+print \"A\"
+give m * 10
+end
+task b
+print \"b\"
+give 5
+end
+await task a
+take a x1
+await task b
+take b x2
+print x1 + x2, \" \"";
+        assert_eq!(
+            alone("serial", two),
+            [
+                r#""aAb15 aAb25 ""#,
+                r#""aAb15 baA25 ""#,
+                r#""baA15 aAb25 ""#,
+                r#""baA15 baA25 ""#
+            ]
+        );
+        // A concurrent actor takes the next message while it waits.
+        assert!(alone("concurrent", two).len() > 4);
+    }
+
+    #[test]
+    fn a_receive_cancels_the_tasks_it_leaves() {
+        let code = "task a
+await else undo
+print \"late\"
+give
+label undo
+print \"undo\"
+quit
+end
+set x x + 1
+print m, \" \"";
+        // The task had not started, it waited, or it was over already.
+        let all = alone("serial", code);
+        assert_eq!(all, [r#""1 2 ""#]);
+        let all = alone("serial", &code.replace("set x", "await\nset x"));
+        for (printed, possible) in [
+            ("1 2 ", true),
+            ("1 undo2 undo", true),
+            ("late1 2 ", true),
+            ("1 2 undo", true),
+            ("lateundo1 2 ", false),
+        ] {
+            assert_eq!(
+                all.contains(&format!("{printed:?}")),
+                possible,
+                "{printed} {all:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failure_of_a_task_reaches_who_awaits_it() {
+        let code = "set x m
+task a
+set x 7
+throw 4
+end
+await task a
+take a else bad code
+print \"no\"
+label bad
+print code, x, \" \"";
+        assert_eq!(alone("serial", code), [r#""47 47 ""#]);
+        // Nobody caught it, so the receive fails. What the task had done stays.
+        let code = code
+            .replace(
+                "take a else bad code\nprint \"no\"\nlabel bad\nprint code, x, \" \"",
+                "take a",
+            )
+            .replace("set x m", "print x");
+        assert_eq!(alone("serial", &code), [r#""07""#]);
+        // A panic cannot be caught.
+        let code = "task a\nfail\nend\nawait task a\ntake a else bad code\nlabel bad\nprint \"no\"";
+        assert_eq!(alone("serial", code), [r#""""#]);
+        // A failure that nobody waited for fails the receive when it returns.
+        let code = "task a\nthrow 1\nend\nawait\nset x x + 1\nprint x";
+        assert_eq!(alone("serial", code), [r#""11""#, r#""12""#]);
+    }
+
+    #[test]
+    fn a_scope_ends_its_own_tasks_only() {
+        let code = "task out 1
+await
+print \"out\"
+end
+task in 2
+await else undo
+label undo
+throw 9
+end
+await
+cancel-tasks 2
+await tasks 2
+hear 2 else bad code
+print \"quiet \"
+goto on
+label bad
+print code, \" \"
+label on
+await task out
+take out";
+        let all = alone("serial", code);
+        for (printed, possible) in [
+            ("quiet outquiet out", true),
+            ("9 out9 out", true),
+            ("outquiet 9 out", true),
+            ("quiet quiet ", false),
+        ] {
+            assert_eq!(
+                all.contains(&format!("{printed:?}")),
+                possible,
+                "{printed} {all:?}"
+            );
+        }
+    }
+
+    /// A block with two tasks and this code in it. `hear` prints what it ends with.
+    fn block(first: &str, second: &str, code: &str) -> Vec<String> {
+        alone(
+            "serial",
+            &format!(
+                "open 5 0
+handler wrong c
+task a 5 stops 0 out
+{first}
+end
+task b 5 stops 0 out
+{second}
+end
+{code}
+let k 0
+goto close
+label wrong
+let k 1
+goto close
+label out
+let k 1
+label close
+handler none
+close 5 6 k
+await tasks 5 else again
+hear 5 else lost c
+print \"ok \"
+goto over
+label lost
+print \"lost\", c, \" \"
+goto over
+label again
+close 5 6 1
+await tasks 5 kept
+forget 5
+quit
+label over"
+            ),
+        )
+    }
+
+    #[test]
+    fn a_failed_task_ends_its_block() {
+        let waits = "await else undo\nawait else undo\nprint \"b\"\ngive\nlabel undo\nprint \"undo \"\nquit";
+        // The other task is cancelled, and the code stops at its wait.
+        let all = block("throw 7", waits, "await stops 0 out task b\nprint \"no\"");
+        // Only a task that was over before is taken.
+        let none = |o: &String| !o.replace("bno", "").contains("no");
+        assert!(all.iter().all(none), "{all:?}");
+        assert!(
+            all.iter().all(|o| o.matches("lost7 ").count() == 2),
+            "{all:?}"
+        );
+        assert!(all.iter().any(|o| o.contains("undo ")), "{all:?}");
+        // Code that comes to no wait goes on to its end.
+        let all = block("throw 7", "give", "print \"end \"");
+        assert_eq!(all, [r#""end lost7 end lost7 ""#]);
+        // The first failure counts.
+        let all = block("throw 7", "throw 8", "await stops 0 out tasks 5");
+        assert!(all.contains(&r#""lost7 lost8 ""#.to_string()), "{all:?}");
+        // Without a failure the block waits for its tasks.
+        let all = block("await\nprint \"a \"", "give", "");
+        assert_eq!(all, [r#""a ok a ok ""#]);
+        // A panic cannot be caught.
+        let all = block("fail", "give", "");
+        assert_eq!(all, [r#""""#]);
+    }
+
+    #[test]
+    fn a_result_that_is_there_comes_before_the_stop() {
+        // The code can take the error of the task that it waited for.
+        let code =
+            "await stops 0 out task a\ntake a else took c\nlabel took\nprint \"took\", c, \" \"";
+        assert_eq!(
+            block("throw 7", "give", code),
+            [r#""took7 lost7 took7 lost7 ""#]
+        );
+        // Then no task can be started any more: the code stops right there.
+        let code = format!("{code}\ntask c 5 stops 0 out\nprint \"c\"\nend\nprint \"no\"");
+        assert_eq!(
+            block("throw 7", "give", &code),
+            [r#""took7 lost7 took7 lost7 ""#]
+        );
+    }
+
+    #[test]
+    fn main_does_not_take_a_task_that_its_block_has_cancelled() {
+        let input = "actors 1
+outputs
+actor Main serial program
+receive m
+open 5 0
+task a 5
+await
+throw 7
+end
+task b 5
+give 1
+end
+await stops 0 out task b
+take b v else gone c
+print \"b \"
+goto out
+label gone
+print \"no \"
+label out
+close 5 6 1
+await tasks 5 kept
+hear 5 else lost c
+label lost
+print \"lost\", c
+end
+mail Main 1";
+        assert_eq!(outputs(input), [r#""b lost0""#, r#""lost7""#]);
+    }
+
+    #[test]
+    fn code_that_fails_by_itself_cancels_the_tasks_of_its_block() {
+        let waits = "await else undo\nlabel undo\nprint \"undo \"\nquit";
+        let all = block("give", waits, "await stops 0 out task a\ngoto wrong");
+        // Its own error is the one that goes on, and nothing of the block counts.
+        assert!(all.iter().all(|o| o.matches("ok ").count() == 2), "{all:?}");
+        // A task that fails only then is not heard.
+        let fails = "await else undo\nawait else undo\nthrow 7\nlabel undo\nthrow 8";
+        let all = block("give", fails, "await stops 0 out task a\ngoto wrong");
+        assert!(all.contains(&r#""ok ok ""#.to_string()), "{all:?}");
+        assert!(all.iter().all(|o| !o.contains("lost8")), "{all:?}");
+    }
+
+    #[test]
+    fn a_cleanup_is_not_stopped_by_a_block_around_it() {
+        let inside = |depth| {
+            format!(
+                "open 5 {depth}
+task a 5
+throw 7
+end
+await kept
+print \"on \"
+await stops 1 out kept
+print \"end \"
+label out
+close 5 6 0
+await tasks 5 kept
+hear 5 else lost c
+label lost
+print \"lost\", c, \" \""
+            )
+        };
+        // Opened outside of the cleanup, or in it.
+        assert_eq!(
+            alone("serial", &inside(0)),
+            [r#""on end lost7 on end lost7 ""#]
+        );
+        let all = alone("serial", &inside(1));
+        assert!(
+            all.contains(&r#""on lost7 on lost7 ""#.to_string()),
+            "{all:?}"
+        );
+    }
+
+    #[test]
+    fn a_stored_task_outlives_its_block() {
+        let code = "open 5 0
+task a 5
+give m
+end
+keep a 5
+close 5 6 0
+await tasks 5 kept
+hear 5 else lost c
+label lost
+await task a
+take a v
+print v";
+        assert_eq!(alone("serial", code), [r#""12""#]);
+        let (broken, text) = (code.replace("keep a 5\n", ""), "forgotten");
+        let input = format!("actors 1\nactor A serial\nreceive m\n{broken}\nend\nmail A 1");
+        assert!(check(&input, false).is_err(), "{text}");
+    }
+
+    #[test]
+    fn whoever_waits_for_a_failed_actor_hears_why() {
+        let input = "actors 1
+outputs
+restarts 1
+text 1 \"no good\"
+text 2 \"asked\"
+actor A serial started
+starting again id
+if id == 1
+fail 1
+end
+end
+receive m
+if m == 1
+throw 5, 2
+end
+end
+actor Main serial
+receive m
+spawn a A 1
+await ready @a told how why
+print how, \" \", text why, \"|\"
+spawn b A 2
+send A@b m
+send A@b m
+stop @b
+await done @b told how why
+print how, \" \", text why
+end
+mail Main 1";
+        assert_eq!(
+            outputs(input),
+            [
+                // Its failures can also be far apart.
+                r#""1 actor A failed to start: no good|0 <text 0>""#,
+                r#""1 actor A failed to start: no good|2 actor A failed: asked""#
+            ]
+        );
+        let all = outputs(&input.replace("mail Main 1", "mail Main 2"));
+        assert_eq!(all, [r#""1 actor A failed to start: no good|0 <text 0>""#]);
+    }
+
+    #[test]
+    fn a_failure_lets_the_others_clean_up() {
+        let code = "if m == 2
+throw
+end
+await else undo
+print \"on \"
+give
+label undo
+set x x + 5
+await kept
+print \"undo\", x";
+        assert_eq!(alone("concurrent", code), [r#""on ""#, r#""undo5""#]);
+        // A panic leaves no time for that.
+        let panics = code.replace("throw", "fail");
+        assert_eq!(alone("concurrent", &panics), [r#""""#, r#""on ""#]);
+        // Not even for the rest, if it is in a cleanup.
+        let panics = code.replace("await kept", "fail");
+        assert_eq!(alone("concurrent", &panics), [r#""""#, r#""on ""#]);
+    }
+
+    #[test]
+    fn a_restart_waits_for_a_cleanup_that_cancels_a_task() {
+        // The first message fails while the second is in its cleanup.
+        let input = "actors 1
+outputs
+restarts 3
+actor A concurrent
+starting again
+if again == 1
+print \"again \"
+end
+end
+receive m
+if m == 1
+await
+throw
+end
+await kept
+task a 1
+await
+end
+cancel-tasks 1
+await tasks 1 kept
+print \"clean \"
+end
+mail A 1
+mail A 2";
+        let all = outputs(input);
+        assert!(all.contains(&r#""clean again ""#.to_string()), "{all:?}");
+        // The start hook is never lost, and never runs before the cleanup is over.
+        assert!(all.iter().all(|o| o.contains("again")), "{all:?}");
+        assert!(all.iter().all(|o| !o.contains("forever")), "{all:?}");
+    }
+
+    #[test]
+    fn a_cleanup_before_a_restart_has_a_time_limit() {
+        let code = "if m == 2
+throw
+end
+await else undo
+give
+label undo
+print \"a\"
+await kept
+print \"b\"";
+        assert_eq!(alone("concurrent", code), [r#""""#, r#""ab""#]);
+        let input = format!(
+            "actors 1\noutputs\ncleanup limit\nactor A concurrent\nreceive m\n{code}\nend\nmail A 1\nmail A 2"
+        );
+        assert_eq!(outputs(&input), [r#""""#, r#""a""#, r#""ab""#]);
+    }
+
+    #[test]
+    fn an_actor_that_ends_stops_what_it_started() {
+        let input = "actors 1
+outputs
+restarts 0
+actor Main serial program
+receive start
+spawn a Parent
+send Parent@a 1
+send Parent@a 2
+await done @a
+await drain
+print \"over\"
+end
+actor Parent serial started
+var child -1
+starting again
+if again == 0
+spawn c Child
+set child c
+end
+end
+receive m
+if m == 2
+fail
+end
+send Child@child m
+end
+actor Child serial started
+receive m
+print \"got \", m, \" \"
+end
+stopping
+print \"child ends \"
+end
+mail Main 0";
+        // It fails once: it ends, or goes on with its child. Then nobody ends it.
+        assert_eq!(
+            outputs(input),
+            [
+                r#""got 1 " and then waits forever"#,
+                r#""got 1 child ends over""#,
+                r#""got 1 overchild ends ""#
+            ]
+        );
+        // The actors that `main` started do not depend on each other.
+        let apart = input.replace("spawn a Parent", "spawn a Parent\nspawn b Child");
+        let apart = apart.replace("await drain", "await drain\nsend Child@b 7\nawait drain");
+        assert!(outputs(&apart).contains(&r#""got 1 child ends got 7 over""#.to_string()));
+    }
+
+    #[test]
+    fn a_task_can_go_to_another_scope() {
+        let code = "task a 1
+await
+print \"a \"
+give m
+end
+hand a 2
+cancel-tasks 1
+await tasks 1
+await task a
+take a y
+print y, \" \"";
+        assert_eq!(alone("serial", code), [r#""a 1 a 2 ""#]);
+    }
+
+    #[test]
+    fn a_cancelled_task_has_no_result() {
+        let code = "task a
+await else undo
+give 7
+label undo
+print \"undo \"
+quit
+end
+await
+cancel a
+await task a
+take a y else lost why
+print y, \" \"
+goto over
+label lost
+print \"why\", why, \" \"
+label over";
+        // It was cancelled before it began, while it waited, or too late.
+        let all = alone("serial", code);
+        for (printed, possible) in [
+            ("why2 7 ", true),
+            ("undo why2 why2 ", true),
+            ("7 7 ", true),
+            ("undo 7 7 ", false),
+        ] {
+            assert_eq!(
+                all.contains(&format!("{printed:?}")),
+                possible,
+                "{printed} {all:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_send_says_why_it_was_refused() {
+        let input = "actors 1
+outputs
+actor Main serial program
+receive start
+spawn a Worker
+try-send x Worker@a 1
+try-send y Worker@a 2
+stop @a
+try-send z Worker@a 3
+await done @a
+try-send w Worker@a 4
+print x, y, z, w
+end
+actor Worker serial mailbox 1 started
+receive m
+end
+mail Main 0";
+        // The first message may have left the mailbox before the second one.
+        assert_eq!(
+            outputs(input),
+            [r#""0023""#, r#""0033""#, r#""0123""#, r#""0133""#]
+        );
+    }
+
+    #[test]
+    fn texts_are_put_together() {
+        let code = "join a \"n\", m, bool m == 1
+join b text a, \"!\"
+join c \"n1true!\"
+print text b, b == c, 7 / m, \" \"";
+        assert_eq!(alone("serial", code), [r#""n1true!17 n2false!03 ""#]);
+    }
+
+    #[test]
+    fn a_fault_of_the_arithmetic_can_be_caught() {
+        let code = "handler bad code
+let y 9223372036854775807 + m
+label bad
+print code
+let code 0
+handler bad2 code
+let y m % (m - 1)
+label bad2
+print code, \" \"";
+        assert_eq!(alone("serial", code), [r#""12 10 ""#]);
+    }
+
+    #[test]
+    fn a_loop_without_effect_is_not_a_pass() {
+        let input = COUNTER
+            .replace("let i i + 1\n", "")
+            .replace("send Counter i, 10\nawait\n", "");
+        let error = check(&input, false).unwrap_err();
+        assert_eq!(
+            error,
+            "inconclusive: Main loops without any effect. What follows is not modelled"
+        );
+    }
+
+    #[test]
+    fn rejects_bad_jumps_and_messages() {
+        for (from, to, message) in [
+            ("goto again", "goto nowhere", "unknown label nowhere"),
+            ("let i 0", "label again", "declared twice"),
+            (
+                "send Counter i, 10",
+                "send Counter i",
+                "Counter has 2 values",
+            ),
+            ("mail Main 0", "mail Main 0, 1", "Main has 1 values"),
+            ("receive n by", "receive n n", "declared twice"),
+            ("\\h", "\\q", "unknown escape"),
+            (
+                "outputs",
+                "fewer states\ncancel any\noutputs",
+                "fewer states needs",
+            ),
+            ("let i 0", "push i 0", "unknown list i"),
+            ("let i 0", "new i 0\nlet i 0", "i is a list"),
+            ("let i 0", "new l 0\nlet i l", "use l[...]"),
+            (
+                "let i 0",
+                "spawn i Counter 0",
+                "not an actor started with 1",
+            ),
+            ("await\nlet", "await soon\nlet", "await takes no soon"),
+        ] {
+            let error = check(&COUNTER.replace(from, to), false).unwrap_err();
+            assert!(error.contains(message), "{to}: {error}");
+        }
     }
 
     #[test]

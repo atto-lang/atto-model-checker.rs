@@ -84,7 +84,40 @@ fn actor_models() {
         0,
         "HOLDS in every schedule of this model: 11 states\n",
     );
-    check(&["--actors"], "actors 1\nnope", 2, "line 2: unknown record nope");
+    check(
+        &["--actors"],
+        "actors 1\nnope",
+        2,
+        "line 2: unknown record nope",
+    );
+    // Printed by atto-source.cranelift from tests/fixtures/actor-models/till.atto.
+    let compiled = include_str!("../examples/actors/compiled-till.actors");
+    check(
+        &["--actors"],
+        compiled,
+        0,
+        r#"HOLDS in every schedule of this model: 476 states
+6 different outputs:
+  "cake: 6\nclosing: 6\nlast: closing\nclosed\n"
+  "cake: 6\ntea #1: 7\nclosing: 7\nlast: closing\nclosed\n"
+  "closing: 10\nlast: closing\nclosed\n"
+  "tea #1: 7\ncake: 3\nclosing: 3\nlast: closing\nclosed\n"
+  "tea #1: 7\ncake: 6\nclosing: 6\nlast: closing\nclosed\n"
+  "tea #1: 7\nclosing: 7\nlast: closing\nclosed\n"
+"#,
+    );
+    let file = std::env::temp_dir().join(format!("atto-printed-{}", std::process::id()));
+    let args = ["--actors", "--printed", file.to_str().unwrap()];
+    std::fs::write(
+        &file,
+        "tea #1: 7\ncake: 6\nclosing: 6\nlast: closing\nclosed\n",
+    )
+    .unwrap();
+    check(&args, compiled, 0, "POSSIBLE: one of 6 outputs\n");
+    std::fs::write(&file, "cake: 4\n").unwrap();
+    let answer = "NOT POSSIBLE: no schedule of this model prints \"cake: 4\\n\"\n";
+    check(&args, compiled, 1, answer);
+    std::fs::remove_file(&file).unwrap();
 }
 
 #[test]
@@ -103,6 +136,16 @@ fn mail_queues() {
   start
 ",
     );
-    check(&["--mail-queues", "no-such-rule"], "", 2, "unknown rule to break");
-    check(&["--mail-queues", "shared-room", "x"], "", 2, "at most one rule");
+    check(
+        &["--mail-queues", "no-such-rule"],
+        "",
+        2,
+        "unknown rule to break",
+    );
+    check(
+        &["--mail-queues", "shared-room", "x"],
+        "",
+        2,
+        "at most one rule",
+    );
 }

@@ -22,7 +22,7 @@ Run the tests with `cargo test --locked`.
 
 ## Current scope
 
-This is reachability checking of a finite graph. Generating schedules from Atto actors and temporal logic are future work.
+This is reachability checking of a finite graph. Temporal logic is future work.
 
 This project covers the scope proposed under `atto-model-check.rs`.
 
@@ -103,14 +103,65 @@ mail Till 2
 invariant Till.balance + Till.paid == 1
 ```
 
-Other instructions are `send ACTOR VALUE`, `fail`, `may-fail` and `else`.
-Invariants see committed state only.
+A message of several values is `receive a b`. `starting again a b` ... `end` before
+`receive` runs when the actor starts and after each restart (then `again` is 1).
+`stopping` ... `end` runs before it ends. Invariants see committed state only.
+
+| Instruction | Meaning |
+|---|---|
+| `let X VALUE`, `set VAR VALUE` | A local, and state |
+| `send A VALUE, VALUE` | A refused send does nothing |
+| `try-send X A VALUE, VALUE` | X says why it was refused: 1 full, 2 stopping, 3 ended, or else 0 |
+| `if`, `else`, `end`, `label L`, `goto L` | Branches and loops |
+| `await` | Other receives may run here. `await ready A`, `await done A`, `await task X` and `await tasks SCOPE` wait for something, `await drain` until no other actor has anything left to do |
+| `await ... else L`, `await ... kept` | Where a cancelled receive or task goes on with its cleanup, and a wait in that cleanup |
+| `fail VALUE`, `may-fail`, `throw VALUE, VALUE` | A panic runs no cleanup. An error does |
+| `quit` | The end of a cleanup after a cancellation |
+| `handler L X` | An error of the arithmetic goes to L. X is 1 for an overflow, 2 for a division by zero |
+| `print "text", VALUE, bool VALUE, text VALUE` | |
+| `join X "text", VALUE` | The number of the text put together, for `text X` |
+| `stop A`, `done A`, `drain` | End an actor, and short forms of two waits |
+| `stop-newest X` | Stop the newest actor that has not ended. X is its number, or -1 if there is none |
+
+**Lists.** `list N` is state, `new L VALUE, VALUE` a local one. `push L VALUE`,
+`put L POSITION, VALUE`, `pop L X`, `copy L FROM`, `L[POSITION]` and `L.size` work on both.
+
+**Tasks.** `task X SCOPE` ... `end` starts a task of this receive. It has copies of
+all locals. `give VALUES` or `throw VALUES` ends it. `take X a b else L c d` gets the result
+after `await task X`, or the error; for a cancelled task `c` is 2. `cancel X` and
+`cancel-tasks SCOPE` cancel, and `hear SCOPE else L c d` gets an error that nobody took.
+`hand X SCOPE` moves a task to another scope, and `keep X SCOPE` also lets its result
+outlive that scope.
+
+**Blocks.** `open SCOPE DEPTH` begins a `task scope`. DEPTH is the number of cleanups that
+are running there, one inside the other. The first task that fails cancels the others and
+stops the code of the block. That happens only where the code names an edge for it,
+`await stops DEPTH L task X` or `task X SCOPE stops DEPTH L`, and never in a cleanup that
+the block is not in. A result that was there before comes first. `close SCOPE LAST CANCEL` is the
+end of its code: tasks of the scopes up to LAST are its own now, and are cancelled if
+CANCEL is not 0. After `await tasks SCOPE`, `hear SCOPE else L c d` ends the block and gets
+the error of the first failed task, unless the code had failed by itself. `forget SCOPE`
+ends the block without that.
+
+**Actors that are started.** With `actor NAME serial started` there is none at first.
+`spawn X NAME VALUE, VALUE` starts one and X is its number. `NAME@X` is that actor, for
+example in `send NAME@X 1`. `actor NAME serial program` is the code of `main`: it
+sends at once, and its failure ends the search as unfinished. `await ready A told X T`, and
+the same with `done`, sets X to 1 if A failed in its first start, to 2 if it failed for good later,
+and to 0 otherwise. T is then the text of the error: the name of the actor, and the last
+value that it had thrown, or the value of its `fail`. When an actor ends, also
+after a failure, the actors it started are told to stop. A restart keeps them.
 
 | Setting | Meaning |
 |---|---|
 | `publish at-commit` | Default, the rule in atto-spec chapter 18. `publish immediate` shows what goes wrong otherwise |
 | `commit at-await` | Default: an `await` commits state and mail. `commit at-end` is an alternative for serial actors only |
 | `cancel any` | Any suspended receive may be cancelled at any time |
+| `restarts N` | After more than N failures of an actor the search looks at both: it ends for good, or its failures were far apart and it goes on. Without this setting it always goes on |
+| `cleanup limit` | The time for the cleanup before a restart can run out. What still waits is then dropped |
+| `fewer states` | Skip orders of steps that no other actor can notice. The outputs stay the same |
+| `outputs` | List every text that a finished run can have printed. May replace the invariant |
+| `text N "..."` | What `print text N` prints |
 | `states N` | Stop after N states (200,000). An unfinished search is an error, never a pass |
 
 `--check-swaps` also runs every pair of independent steps in both orders and
@@ -118,10 +169,26 @@ stops if they disagree. Two steps are independent when no actor is touched by
 both; a send touches its target.
 
 The rules are those proved about in `formal/verification/lean/actors` in atto-spec.
-The model is written by hand. Nothing checks that it matches an `.atto` program,
-and a result covers only the starting mail given. A refused send continues with
-the next instruction. Child tasks, timers, restart limits and copies versus
-moves are not modelled.
+A result covers only the starting mail given. A refused send continues with the
+next instruction. Tasks, cleanup, start hooks and restarts are not in that proof: tests
+compare them with compiled programs. How long something takes, and copies versus moves are
+not modelled.
+
+### From a program
+
+atto-source.cranelift makes such a model from a program, so nothing is written by
+hand:
+
+```bash
+orescranelift print-actor-model-v1 till.atto | atto-model-checker --actors
+```
+
+It refuses a program that the model cannot express. Its `docs/ACTOR_MODEL_V1.md`
+says what is covered. `examples/actors/compiled-till.actors` is such a model.
+
+`--actors --printed FILE` checks a real run instead: it exits with 0 if some
+schedule prints exactly the text in FILE, and with 1 if none does. That is how
+compiled programs are compared with their models.
 
 Exit codes: 0 holds, 1 broken, 2 bad input or unfinished.
 

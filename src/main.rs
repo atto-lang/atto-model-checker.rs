@@ -176,7 +176,8 @@ fn main() -> ExitCode {
         };
     }
     if !args.is_empty() && args != ["--liveness"] && args != ["--wait-dependencies"]
-        && args != ["--actors"] && args != ["--actors", "--check-swaps"] {
+        && args != ["--actors"] && args != ["--actors", "--check-swaps"]
+        && !matches!(args.as_slice(), [a, b, _] if a == "--actors" && b == "--printed") {
         eprintln!("unexpected arguments");
         return ExitCode::from(2);
     }
@@ -187,6 +188,10 @@ fn main() -> ExitCode {
                 run(&input, &args).map(|output| (output, false))
             } else if args == ["--wait-dependencies"] {
                 wait_dependencies::analyze(&input)
+            } else if args[0] == "--actors" && args.len() == 3 {
+                let printed = std::fs::read_to_string(&args[2])
+                    .map_err(|error| format!("{}: {error}", args[2]))?;
+                actors::check_printed(&input, &printed)
             } else if args[0] == "--actors" {
                 actors::check(&input, args.len() == 2)
             } else {
